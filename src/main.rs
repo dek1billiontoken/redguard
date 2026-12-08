@@ -12,6 +12,7 @@ mod lockfile;
 mod pkg;
 mod sshwatch;
 mod supply;
+mod web;
 mod webshell;
 mod webwatch;
 
@@ -97,6 +98,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Dashboard in the browser: bans and why, web and SSH attackers, the
+    /// host check and every action taken; ban and unban with a click.
+    /// Loopback only by default, login with a token.
+    Web(web::Config),
     /// File integrity monitoring: record hashes, later report changes.
     Fim {
         #[command(subcommand)]
@@ -279,6 +284,7 @@ fn main() -> ExitCode {
             json,
         } => ci::run(&paths, strict, json),
         Cmd::Doctor { strict, json } => doctor::run(&mut enforce::System, strict, json),
+        Cmd::Web(cfg) => web::serve(cfg),
         Cmd::CheckLock {
             paths,
             min_age,

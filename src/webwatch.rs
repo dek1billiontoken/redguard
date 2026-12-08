@@ -125,7 +125,7 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -551,7 +551,7 @@ pub struct Offender {
 }
 
 impl Offender {
-    fn reason(&self, t: Thresholds) -> String {
+    pub(crate) fn reason(&self, t: Thresholds) -> String {
         let mut kinds: Vec<String> = self.kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
         if self.burst >= t.of("burst") {
             kinds.push(format!("burst {}/{BURST_SECS}s", self.burst));

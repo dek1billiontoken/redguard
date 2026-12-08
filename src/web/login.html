@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<title>redguard · log in</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="login-page">
+<main class="login">
+  <h1><span class="mark" aria-hidden="true"></span>redguard</h1>
+  <form method="post" action="/login">
+    <label for="token">Login token <span class="th">· โทเค็นเข้าสู่ระบบ</span></label>
+    <input id="token" name="token" type="password" autocomplete="off" required autofocus spellcheck="false">
+    {{error}}
+    <button type="submit">Log in · เข้าสู่ระบบ</button>
+  </form>
+  <p class="hint">On the server / บนเซิร์ฟเวอร์: <code>sudo cat {{token_file}}</code></p>
+</main>
+</body>
+</html>
