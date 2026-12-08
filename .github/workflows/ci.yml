@@ -3,6 +3,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -28,3 +31,19 @@ jobs:
           cargo run -q --locked -- check-pkg npm crossenv; rc=$?
           set -e
           [ "$rc" -eq 1 ]
+      # Live check-lock: a locked malicious version blocks (exit 1); an old
+      # vulnerable one warns and passes (exit 0); our own Cargo.lock passes.
+      - if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          out=$(cargo run -q --locked -- check-lock tests/fixtures/check-lock-malware); rc=$?
+          set -e
+          echo "$out"
+          [ "$rc" -eq 1 ]
+          grep -q "known malicious" <<<"$out"
+          out=$(cargo run -q --locked -- check-lock tests/fixtures/check-lock-vulnerable)
+          echo "$out"
+          grep -q "warn   npm lodash 4.17.15" <<<"$out"
+          cargo run -q --locked -- check-lock Cargo.lock
+      - run: cargo run -q --locked -- check-ci --strict

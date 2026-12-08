@@ -2,12 +2,15 @@
 //! running. Runtime checks report by default; `--enforce` (opt-in) bans
 //! through fail2ban or stops processes, with the safeguards in `enforce`.
 
+mod ci;
 mod enforce;
 mod fim;
 mod follow;
 mod hook;
+mod lockfile;
 mod pkg;
 mod sshwatch;
+mod supply;
 mod webshell;
 mod webwatch;
 
@@ -40,9 +43,48 @@ enum Cmd {
         /// Version to check vulnerabilities for (default: any).
         #[arg(long)]
         version: Option<String>,
-        /// Skip the OSV lookup (look-alike check only).
+        /// Skip the OSV and registry lookups (look-alike check only).
         #[arg(long)]
         offline: bool,
+        /// Block a version published more recently than this (npm, PyPI):
+        /// e.g. 72h, 3d; 0 turns it off.
+        #[arg(long, default_value = "3d")]
+        min_age: String,
+    },
+    /// Check every version in lock files: malware and vulnerabilities (OSV),
+    /// versions newer than --min-age (npm, PyPI), install scripts.
+    CheckLock {
+        /// Lock files, or directories holding them (default: here).
+        /// package-lock.json, yarn.lock, pnpm-lock.yaml, requirements*.txt,
+        /// poetry.lock, uv.lock, Pipfile.lock, Cargo.lock, composer.lock,
+        /// Gemfile.lock.
+        #[arg(default_value = ".")]
+        paths: Vec<PathBuf>,
+        /// Block versions published more recently than this: e.g. 72h, 3d;
+        /// 0 turns it off.
+        #[arg(long, default_value = "3d")]
+        min_age: String,
+        /// Package allowed a version newer than --min-age, e.g. for an
+        /// urgent security fix (repeatable).
+        #[arg(long = "allow-new", value_name = "NAME")]
+        allow_new: Vec<String>,
+        /// No network: list install scripts and unpinned entries only.
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Risky GitHub Actions workflows: pull_request_target running PR code,
+    /// script injection, unpinned actions, missing permissions.
+    CheckCi {
+        /// Repositories or workflow files (default: here).
+        #[arg(default_value = ".")]
+        paths: Vec<PathBuf>,
+        /// Fail (exit 1) on warnings too, not only HIGH findings.
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// File integrity monitoring: record hashes, later report changes.
     Fim {
@@ -217,7 +259,22 @@ fn main() -> ExitCode {
             name,
             version,
             offline,
-        } => pkg::check(&ecosystem, &name, version.as_deref(), offline),
+            min_age,
+        } => supply::parse_duration(&min_age)
+            .and_then(|a| pkg::check(&ecosystem, &name, version.as_deref(), offline, a)),
+        Cmd::CheckCi {
+            paths,
+            strict,
+            json,
+        } => ci::run(&paths, strict, json),
+        Cmd::CheckLock {
+            paths,
+            min_age,
+            allow_new,
+            offline,
+            json,
+        } => supply::parse_duration(&min_age)
+            .and_then(|a| supply::check_lock(&paths, a, &allow_new, offline, json)),
         Cmd::Fim {
             action: FimAction::Init { baseline, paths },
         } => fim::init(&baseline, &paths),

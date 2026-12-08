@@ -1,10 +1,13 @@
 //! Package check before install: known malware (OSV `MAL-*` advisories),
 //! names one or two edits away from a popular package (typosquatting), and
-//! known vulnerabilities. Exit 1 blocks (malware or a look-alike), 0 passes,
-//! with vulnerabilities reported as warnings.
+//! known vulnerabilities, and (npm, PyPI) a version newer than `--min-age`.
+//! Exit 1 blocks (malware, a look-alike, too new), 0 passes, with
+//! vulnerabilities reported as warnings.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+
+use crate::supply::{self, Age};
 
 const OSV_QUERY: &str = "https://api.osv.dev/v1/query";
 
@@ -249,7 +252,8 @@ fn query_osv(eco: &str, name: &str, version: Option<&str>) -> Result<Value> {
     if let Some(v) = version {
         body["version"] = json!(v);
     }
-    let resp: Value = ureq::post(OSV_QUERY)
+    let resp: Value = supply::agent()
+        .post(OSV_QUERY)
         .send_json(&body)
         .context("querying api.osv.dev")?
         .body_mut()
@@ -258,7 +262,13 @@ fn query_osv(eco: &str, name: &str, version: Option<&str>) -> Result<Value> {
     Ok(resp)
 }
 
-pub fn check(eco: &str, name: &str, version: Option<&str>, offline: bool) -> Result<u8> {
+pub fn check(
+    eco: &str,
+    name: &str,
+    version: Option<&str>,
+    offline: bool,
+    min_age: i64,
+) -> Result<u8> {
     let eco = canonical_eco(eco)?;
     let mut block = false;
     if let Some(p) = lookalike(eco, name) {
@@ -296,13 +306,54 @@ pub fn check(eco: &str, name: &str, version: Option<&str>, offline: bool) -> Res
             }
         }
     }
+    if !offline && min_age > 0 {
+        let t = supply::now();
+        let cutoff = t - min_age;
+        let (ver, age) = supply::published(&supply::agent(), eco, name, version, cutoff);
+        let shown = ver.as_deref().unwrap_or("(latest)");
+        match age {
+            Age::At(at) if at > cutoff => {
+                println!(
+                    "BLOCK  {name} {shown} was published {} ago, newer than --min-age {}",
+                    supply::fmt_age(t - at),
+                    supply::fmt_age(min_age)
+                );
+                println!(
+                    "       malicious new versions of real packages spread 2026's npm/PyPI worms; wait, pin an older version, or pass --min-age 0"
+                );
+                block = true;
+            }
+            Age::At(at) => println!(
+                "ok     {name} {shown} published {} ago",
+                supply::fmt_age(t - at)
+            ),
+            Age::OlderThanCutoff => println!(
+                "ok     {name} {shown} older than {}",
+                supply::fmt_age(min_age)
+            ),
+            Age::NotFound => {
+                println!("note   {name} not found on the {eco} registry: release age not checked")
+            }
+            Age::Unsupported => {
+                println!("note   release age is checked for npm and PyPI only, not {eco}")
+            }
+            Age::Failed(e) => {
+                println!("warn   release age lookup failed: {e}");
+                lookup_failed = true;
+            }
+        }
+    }
     if block {
         return Ok(1);
     }
     if lookup_failed {
         return Ok(3);
     }
-    println!("ok     {eco} {name}: no malware or look-alike found");
+    if offline {
+        println!("ok     {eco} {name}: no look-alike found (malware not checked offline)");
+    } else {
+        println!("ok     {eco} {name}: no malware or look-alike found");
+    }
     Ok(0)
 }
 
