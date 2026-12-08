@@ -95,9 +95,12 @@ pub fn parse_duration(s: &str) -> Result<i64> {
     if s == "0" {
         return Ok(0);
     }
-    let (num, unit) = s.split_at(s.len().saturating_sub(1));
+    let at = s.char_indices().last().map_or(0, |(i, _)| i);
+    let (num, unit) = s.split_at(at);
     let n: i64 = num
         .parse()
+        .ok()
+        .filter(|n| *n >= 0)
         .with_context(|| format!("bad duration {s:?} (use e.g. 72h, 3d, 0)"))?;
     let mult = match unit {
         "m" => 60,
@@ -593,6 +596,14 @@ mod tests {
         assert_eq!(parse_duration("0").unwrap(), 0);
         assert!(parse_duration("3w").is_err());
         assert!(parse_duration("").is_err());
+        assert!(
+            parse_duration("3д").is_err(),
+            "no panic on a multi-byte unit"
+        );
+        assert!(
+            parse_duration("-3d").is_err(),
+            "a negative age would switch it off"
+        );
         assert_eq!(fmt_age(5 * 3600), "5h");
         assert_eq!(fmt_age(259_200), "3d");
         assert_eq!(fmt_age(600), "10m");

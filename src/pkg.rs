@@ -155,8 +155,20 @@ fn popular(eco: &str) -> &'static [&'static str] {
 fn normalize(eco: &str, name: &str) -> String {
     let n = name.to_ascii_lowercase();
     match eco {
-        // PEP 503: -, _ and . are the same.
-        "PyPI" => n.replace(['_', '.'], "-"),
+        // PEP 503: a run of -, _ and . is one -.
+        "PyPI" => {
+            let mut out = String::with_capacity(n.len());
+            for c in n.chars() {
+                if matches!(c, '-' | '_' | '.') {
+                    if !out.ends_with('-') {
+                        out.push('-');
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
         "crates.io" => n.replace('_', "-"),
         _ => n,
     }
@@ -231,7 +243,7 @@ struct Advisories {
     vulns: Vec<String>,
 }
 
-fn classify(resp: &Value, name: &str, version_given: bool) -> Advisories {
+fn classify(resp: &Value, eco: &str, name: &str, version_given: bool) -> Advisories {
     let mut a = Advisories {
         malware: Vec::new(),
         malware_some: Vec::new(),
@@ -247,14 +259,11 @@ fn classify(resp: &Value, name: &str, version_given: bool) -> Advisories {
         };
         if !supply::is_malware(v) {
             a.vulns.push(line);
-        } else if version_given || affects_all_versions(v, name) {
+        } else if version_given || affects_all_versions(v, eco, name) {
             a.malware.push(line);
         } else {
-            let versions: Vec<&str> = v["affected"]
-                .as_array()
+            let versions: Vec<&str> = affected(v, eco, name)
                 .into_iter()
-                .flatten()
-                .filter(|x| x["package"]["name"].as_str() == Some(name))
                 .flat_map(|x| x["versions"].as_array().into_iter().flatten())
                 .filter_map(Value::as_str)
                 .take(5)
@@ -269,14 +278,25 @@ fn classify(resp: &Value, name: &str, version_given: bool) -> Advisories {
     a
 }
 
+/// The advisory's `affected` entries for `name`, compared the way the
+/// registry compares names (PyPI `My_Pkg` is `my-pkg`). When none matches,
+/// all of them: an entry we can't place is never read as "other versions".
+fn affected<'a>(v: &'a Value, eco: &str, name: &str) -> Vec<&'a Value> {
+    let all: Vec<&Value> = v["affected"].as_array().into_iter().flatten().collect();
+    let want = normalize(eco, name);
+    let mine: Vec<&Value> = all
+        .iter()
+        .copied()
+        .filter(|a| a["package"]["name"].as_str().map(|n| normalize(eco, n)) == Some(want.clone()))
+        .collect();
+    if mine.is_empty() { all } else { mine }
+}
+
 /// The advisory covers every version of `name`: a range from 0 that never
 /// ends, as for a package that was malware from the start.
-fn affects_all_versions(v: &Value, name: &str) -> bool {
-    v["affected"]
-        .as_array()
+fn affects_all_versions(v: &Value, eco: &str, name: &str) -> bool {
+    affected(v, eco, name)
         .into_iter()
-        .flatten()
-        .filter(|a| a["package"]["name"].as_str() == Some(name))
         .flat_map(|a| a["ranges"].as_array().into_iter().flatten())
         .any(|r| {
             let events: Vec<&Value> = r["events"].as_array().into_iter().flatten().collect();
@@ -323,7 +343,7 @@ pub fn check(
     } else {
         match query_osv(eco, name, version) {
             Ok(resp) => {
-                let adv = classify(&resp, name, version.is_some());
+                let adv = classify(&resp, eco, name, version.is_some());
                 for m in &adv.malware {
                     println!("BLOCK  known malicious package: {m}");
                 }
@@ -439,10 +459,10 @@ mod tests {
             {"id": "GHSA-aaaa", "summary": "ReDoS"},
             {"id": "PYSEC-1"}
         ]});
-        let a = classify(&r, "x", true);
+        let a = classify(&r, "npm", "x", true);
         assert_eq!(a.malware, vec!["MAL-2024-1: Malicious code in x"]);
         assert_eq!(a.vulns, vec!["GHSA-aaaa: ReDoS", "PYSEC-1"]);
-        assert!(classify(&json!({}), "x", false).malware.is_empty());
+        assert!(classify(&json!({}), "npm", "x", false).malware.is_empty());
     }
 
     #[test]
@@ -455,15 +475,22 @@ mod tests {
              "affected": [{"package": {"name": "chalk"},
                            "ranges": [{"events": [{"introduced": "0"}, {"last_affected": "1.0.1"}]}]}]}
         ]});
-        let a = classify(&r, "chalk", false);
+        let a = classify(&r, "npm", "chalk", false);
         assert!(a.malware.is_empty());
         assert_eq!(a.malware_some.len(), 2);
         assert!(a.malware_some[0].ends_with("(5.6.1)"));
-        assert_eq!(classify(&r, "chalk", true).malware.len(), 2);
+        assert_eq!(classify(&r, "npm", "chalk", true).malware.len(), 2);
         // Malware from the start: every version blocks.
         let r = json!({"vulns": [{"id": "MAL-2024-9", "affected": [{"package": {"name": "crossenvv"},
             "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}]}]}]}]});
-        assert_eq!(classify(&r, "crossenvv", false).malware.len(), 1);
+        assert_eq!(classify(&r, "npm", "crossenvv", false).malware.len(), 1);
+        // PyPI names compare as the registry does: Evil_Pkg is evil-pkg.
+        let r = json!({"vulns": [{"id": "MAL-2025-7", "affected": [{"package": {"name": "evil-pkg"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]}]}]});
+        assert_eq!(classify(&r, "PyPI", "Evil__Pkg", false).malware.len(), 1);
+        // An entry under a name we can't place still counts.
+        assert_eq!(classify(&r, "npm", "other", false).malware.len(), 1);
+        assert_eq!(normalize("PyPI", "My_.Pkg"), "my-pkg");
     }
 
     #[test]

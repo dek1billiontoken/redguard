@@ -258,12 +258,7 @@ fn pnpm_lock(text: &str) -> Parsed {
                 p.skipped += 1;
                 continue;
             }
-            // v6/v9: name@version; v5: name/version
-            let split = key[1..]
-                .rfind('@')
-                .map(|i| (&key[..i + 1], &key[i + 2..]))
-                .or_else(|| key.rfind('/').map(|i| (&key[..i], &key[i + 1..])));
-            match split {
+            match pnpm_key(key) {
                 Some((n, v)) if plain_version(v) => {
                     p.deps.push(dep("npm", n, v, false));
                     current = Some(p.deps.len() - 1);
@@ -280,6 +275,19 @@ fn pnpm_lock(text: &str) -> Parsed {
     p
 }
 
+/// `name@version` (v6, v9) or `name/version` (v5), scope kept; v5 writes
+/// peers as a `_peer@1.0` suffix, which is dropped (semver has no `_`).
+fn pnpm_key(key: &str) -> Option<(&str, &str)> {
+    let start = if key.starts_with('@') {
+        key.find('/')? + 1
+    } else {
+        0
+    };
+    let i = start + key[start..].find(['@', '/'])?;
+    let version = &key[i + 1..];
+    Some((&key[..i], version.split('_').next().unwrap_or(version)))
+}
+
 // ------------------------------------------------------------------ PyPI
 
 fn requirements(text: &str) -> Parsed {
@@ -293,16 +301,15 @@ fn requirements(text: &str) -> Parsed {
             p.skipped += 1;
             continue;
         }
-        // "numpy == 1.26.4 \\" → "numpy==1.26.4"
+        // "numpy == 1.26.4 --hash=sha256:… \\" → "numpy==1.26.4"
         let spec: String = line
             .split(';')
             .next()
             .unwrap_or("")
-            .trim_end()
-            .trim_end_matches('\\')
-            .chars()
-            .filter(|c| !c.is_whitespace())
+            .split_whitespace()
+            .take_while(|t| !t.starts_with('-') && *t != "\\")
             .collect();
+        let spec = spec.trim_end_matches('\\').to_string();
         match spec.split_once("==") {
             Some((n, v)) if !v.contains([',', '*']) => {
                 let n = n.split('[').next().unwrap_or(n).trim();
@@ -553,15 +560,26 @@ private@^1.0.0:
         );
         let v5 = "lockfileVersion: 5.4\n\npackages:\n\n  /lodash/4.17.21:\n    resolution: {integrity: sha512-c}\n";
         assert_eq!(names(&pnpm_lock(v5)), vec!["lodash@4.17.21"]);
+        let v5peers = "lockfileVersion: 5.4\n\npackages:\n\n  /react-dom/17.0.2_react@17.0.2:\n    resolution: {integrity: x}\n\n  /@babel/core/7.0.0_supports-color@5.5.0:\n    resolution: {integrity: y}\n";
+        assert_eq!(
+            names(&pnpm_lock(v5peers)),
+            vec!["@babel/core@7.0.0", "react-dom@17.0.2"],
+            "v5 peer suffix"
+        );
     }
 
     #[test]
     fn python_files() {
-        let req = "# comment\nrequests==2.32.3 \\\n    --hash=sha256:abc\nDjango[argon2]==5.0.1 ; python_version >= \"3.10\"\nflask>=2\n-r other.txt\ngit+https://github.com/x/y.git\nmypkg @ https://example.com/x.whl\nnumpy == 1.26.4  # pinned\n";
+        let req = "# comment\nrequests==2.32.3 \\\n    --hash=sha256:abc\nDjango[argon2]==5.0.1 ; python_version >= \"3.10\"\nflask>=2\n-r other.txt\ngit+https://github.com/x/y.git\nmypkg @ https://example.com/x.whl\nnumpy == 1.26.4  # pinned\nevilpkg==1.2.3 --hash=sha256:abcd\n";
         let p = requirements(req);
         assert_eq!(
             names(&p),
-            vec!["Django@5.0.1", "numpy@1.26.4", "requests@2.32.3"]
+            vec![
+                "Django@5.0.1",
+                "evilpkg@1.2.3",
+                "numpy@1.26.4",
+                "requests@2.32.3"
+            ]
         );
         assert_eq!(p.unpinned, vec!["flask>=2"]);
         assert_eq!(p.skipped, 2);
