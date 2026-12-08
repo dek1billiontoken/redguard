@@ -32,6 +32,7 @@ pre-commit hook ต้องมี [reddog](https://github.com/dek1billiontoken/
 
 ```bash
 redguard hook install                      # ใน repo ของคุณ
+redguard hook baseline                     # repo เดิมที่มีปัญหาอยู่แล้ว: บันทึกไว้ ให้บล็อกเฉพาะของใหม่ (commit ไฟล์ .redguard/reddog-baseline.json)
 redguard check-pkg pip reqeusts            # BLOCK: เลียนแบบ "requests"
 sudo redguard fim init --baseline /var/lib/redguard/fim.json /etc
 sudo redguard fim check --baseline /var/lib/redguard/fim.json
