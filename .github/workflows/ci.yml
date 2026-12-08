@@ -1,0 +1,30 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      # Live OSV lookup: a real package with known CVEs passes with warnings
+      # (exit 0; an unreachable OSV would be 3), a look-alike is blocked.
+      - if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo run -q --locked -- check-pkg npm lodash --version 4.17.15
+          set +e
+          cargo run -q --locked -- check-pkg npm crossenv; rc=$?
+          set -e
+          [ "$rc" -eq 1 ]

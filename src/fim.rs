@@ -1,0 +1,205 @@
+//! File integrity monitoring: `init` records SHA-256, size and (on Unix)
+//! mode of every file under the given paths; `check` reports what was
+//! added, removed or modified since. Read-only; exit 1 when anything changed.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use walkdir::WalkDir;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Entry {
+    sha256: String,
+    size: u64,
+    mode: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Baseline {
+    roots: Vec<PathBuf>,
+    files: BTreeMap<String, Entry>,
+}
+
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub struct Changes {
+    added: Vec<String>,
+    removed: Vec<String>,
+    modified: Vec<String>,
+    unreadable: Vec<String>,
+}
+
+impl Changes {
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.modified.is_empty()
+    }
+}
+
+fn hash(path: &Path) -> Result<Entry> {
+    let mut f = fs::File::open(path)?;
+    let meta = f.metadata()?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    };
+    #[cfg(not(unix))]
+    let mode = u32::from(meta.permissions().readonly());
+    let sha256 = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Entry {
+        sha256,
+        size: meta.len(),
+        mode,
+    })
+}
+
+/// Every regular file under `roots` (symlinks are not followed).
+fn snapshot(roots: &[PathBuf]) -> (BTreeMap<String, Entry>, Vec<String>) {
+    let mut files = BTreeMap::new();
+    let mut unreadable = Vec::new();
+    for root in roots {
+        for e in WalkDir::new(root).follow_links(false) {
+            let e =
+                match e {
+                    Ok(e) => e,
+                    Err(err) => {
+                        unreadable.push(err.path().map_or_else(
+                            || root.display().to_string(),
+                            |p| p.display().to_string(),
+                        ));
+                        continue;
+                    }
+                };
+            if !e.file_type().is_file() {
+                continue;
+            }
+            let key = e.path().display().to_string();
+            match hash(e.path()) {
+                Ok(entry) => {
+                    files.insert(key, entry);
+                }
+                Err(_) => unreadable.push(key),
+            }
+        }
+    }
+    (files, unreadable)
+}
+
+pub fn diff(old: &BTreeMap<String, Entry>, new: &BTreeMap<String, Entry>) -> Changes {
+    let mut c = Changes::default();
+    for (k, v) in new {
+        match old.get(k) {
+            None => c.added.push(k.clone()),
+            Some(o) if o != v => c.modified.push(k.clone()),
+            _ => {}
+        }
+    }
+    c.removed = old
+        .keys()
+        .filter(|k| !new.contains_key(*k))
+        .cloned()
+        .collect();
+    c
+}
+
+pub fn init(baseline: &Path, paths: &[PathBuf]) -> Result<u8> {
+    let roots: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| fs::canonicalize(p).with_context(|| format!("{}", p.display())))
+        .collect::<Result<_>>()?;
+    let (files, unreadable) = snapshot(&roots);
+    let n = files.len();
+    let b = Baseline { roots, files };
+    fs::write(baseline, serde_json::to_vec_pretty(&b)?)
+        .with_context(|| format!("writing {}", baseline.display()))?;
+    println!("recorded {n} file(s) in {}", baseline.display());
+    for u in &unreadable {
+        eprintln!("unreadable (not recorded): {u}");
+    }
+    Ok(0)
+}
+
+pub fn check(baseline: &Path, json: bool) -> Result<u8> {
+    let text = fs::read(baseline).with_context(|| {
+        format!(
+            "reading {} (create it with `redguard fim init`)",
+            baseline.display()
+        )
+    })?;
+    let b: Baseline = serde_json::from_slice(&text).context("parsing the baseline")?;
+    let (now, unreadable) = snapshot(&b.roots);
+    let mut c = diff(&b.files, &now);
+    c.unreadable = unreadable;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&c)?);
+    } else if c.is_empty() {
+        println!("no changes in {} file(s)", b.files.len());
+    } else {
+        for f in &c.modified {
+            println!("MODIFIED  {f}");
+        }
+        for f in &c.added {
+            println!("ADDED     {f}");
+        }
+        for f in &c.removed {
+            println!("REMOVED   {f}");
+        }
+    }
+    for u in &c.unreadable {
+        eprintln!("unreadable: {u}");
+    }
+    Ok(u8::from(!c.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_added_removed_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::write(d.join("a"), "one").unwrap();
+        fs::write(d.join("b"), "two").unwrap();
+        let roots = vec![d.to_path_buf()];
+        let (before, _) = snapshot(&roots);
+        assert_eq!(before.len(), 2);
+
+        fs::write(d.join("a"), "changed").unwrap();
+        fs::remove_file(d.join("b")).unwrap();
+        fs::write(d.join("c"), "new").unwrap();
+        let (after, _) = snapshot(&roots);
+        let c = diff(&before, &after);
+        let name = |n: &str| d.join(n).display().to_string();
+        assert_eq!(c.modified, vec![name("a")]);
+        assert_eq!(c.removed, vec![name("b")]);
+        assert_eq!(c.added, vec![name("c")]);
+        assert!(diff(&after, &after).is_empty());
+    }
+
+    #[test]
+    fn init_then_check_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("etc");
+        fs::create_dir(&watched).unwrap();
+        fs::write(watched.join("passwd"), "root:x:0:0").unwrap();
+        let base = dir.path().join("base.json");
+        assert_eq!(init(&base, std::slice::from_ref(&watched)).unwrap(), 0);
+        assert_eq!(check(&base, true).unwrap(), 0);
+        fs::write(watched.join("passwd"), "root:x:0:0\nevil:x:0:0").unwrap();
+        assert_eq!(check(&base, true).unwrap(), 1);
+    }
+}

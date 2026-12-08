@@ -1,0 +1,133 @@
+//! Repeated failed SSH logins per source IP, read from an auth log
+//! (Debian/Ubuntu `/var/log/auth.log`, RHEL `/var/log/secure`, or
+//! `journalctl -u ssh` output saved to a file). Reports only: the suggested
+//! firewall command is printed for a person to review, never run.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::IpAddr;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Offender {
+    ip: String,
+    failures: usize,
+    users: Vec<String>,
+}
+
+/// `(ip, user)` from one sshd failure line, if it is one.
+fn parse_line(line: &str) -> Option<(IpAddr, String)> {
+    if !line.contains("sshd") {
+        return None;
+    }
+    let rest = if let Some(i) = line.find("Failed password for ") {
+        &line[i + "Failed password for ".len()..]
+    } else if let Some(i) = line.find("Failed publickey for ") {
+        &line[i + "Failed publickey for ".len()..]
+    } else {
+        let i = line.find("Invalid user ")?;
+        &line[i + "Invalid user ".len()..]
+    };
+    let rest = rest.strip_prefix("invalid user ").unwrap_or(rest);
+    let (user, after) = rest.split_once(" from ")?;
+    let ip = after.split_whitespace().next()?.parse().ok()?;
+    Some((ip, user.trim().to_string()))
+}
+
+pub fn offenders(log: &str, threshold: usize) -> Vec<Offender> {
+    let mut by_ip: BTreeMap<IpAddr, (usize, Vec<String>)> = BTreeMap::new();
+    for line in log.lines() {
+        if let Some((ip, user)) = parse_line(line) {
+            let e = by_ip.entry(ip).or_default();
+            e.0 += 1;
+            if !e.1.contains(&user) && e.1.len() < 10 {
+                e.1.push(user);
+            }
+        }
+    }
+    let mut out: Vec<Offender> = by_ip
+        .into_iter()
+        .filter(|(_, (n, _))| *n >= threshold)
+        .map(|(ip, (failures, users))| Offender {
+            ip: ip.to_string(),
+            failures,
+            users,
+        })
+        .collect();
+    out.sort_by(|a, b| b.failures.cmp(&a.failures).then(a.ip.cmp(&b.ip)));
+    out
+}
+
+pub fn run(log: &Path, threshold: usize, json: bool) -> Result<u8> {
+    let bytes = fs::read(log).with_context(|| format!("reading {}", log.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let found = offenders(&text, threshold.max(1));
+    if json {
+        println!("{}", serde_json::to_string_pretty(&found)?);
+    } else if found.is_empty() {
+        println!(
+            "no IP with {threshold}+ failed SSH logins in {}",
+            log.display()
+        );
+    } else {
+        for o in &found {
+            println!(
+                "{:<40} {:>5} failures  users: {}",
+                o.ip,
+                o.failures,
+                o.users.join(", ")
+            );
+        }
+        println!("\nTo block after review (not run by redguard), e.g.:");
+        for o in found.iter().take(5) {
+            println!("  sudo ufw deny from {} to any port 22", o.ip);
+        }
+        println!("Longer term: key-only logins (PasswordAuthentication no) and fail2ban.");
+    }
+    Ok(u8::from(!found.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOG: &str = "\
+Dec  8 01:00:01 web sshd[101]: Failed password for root from 203.0.113.9 port 51000 ssh2
+Dec  8 01:00:02 web sshd[102]: Failed password for invalid user admin from 203.0.113.9 port 51001 ssh2
+Dec  8 01:00:03 web sshd[103]: Invalid user oracle from 203.0.113.9 port 51002
+Dec  8 01:00:04 web sshd[104]: Failed password for alice from 2001:db8::7 port 40000 ssh2
+Dec  8 01:00:05 web sshd[105]: Accepted publickey for alice from 198.51.100.4 port 1 ssh2
+Dec  8 01:00:06 web CRON[1]: Failed password for nobody from 192.0.2.1 port 1
+Dec  8 01:00:07 web sshd[106]: Failed password for root from not-an-ip port 1 ssh2
+";
+
+    #[test]
+    fn parses_failures() {
+        assert_eq!(
+            parse_line(LOG.lines().nth(1).unwrap()),
+            Some(("203.0.113.9".parse().unwrap(), "admin".into()))
+        );
+        assert!(
+            parse_line(LOG.lines().nth(4).unwrap()).is_none(),
+            "accepted login"
+        );
+        assert!(
+            parse_line(LOG.lines().nth(5).unwrap()).is_none(),
+            "not sshd"
+        );
+        assert!(parse_line(LOG.lines().nth(6).unwrap()).is_none(), "bad ip");
+    }
+
+    #[test]
+    fn threshold_and_order() {
+        let o = offenders(LOG, 3);
+        assert_eq!(o.len(), 1);
+        assert_eq!(o[0].ip, "203.0.113.9");
+        assert_eq!(o[0].failures, 3);
+        assert_eq!(o[0].users, vec!["root", "admin", "oracle"]);
+        assert_eq!(offenders(LOG, 1).len(), 2, "IPv6 counted too");
+    }
+}
