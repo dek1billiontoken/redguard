@@ -87,7 +87,7 @@ fn reddog_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-pub fn run(strict: bool, fail_on: &str) -> Result<u8> {
+pub fn run(strict: bool, fail_on: &str, baseline: Option<&Path>) -> Result<u8> {
     if !matches!(fail_on, "critical" | "high" | "medium" | "low") {
         bail!("--fail-on must be critical, high, medium or low");
     }
@@ -106,12 +106,77 @@ pub fn run(strict: bool, fail_on: &str) -> Result<u8> {
     let _ = fs::remove_dir_all(&tmp);
     let src = tmp.join("src");
     fs::create_dir_all(&src)?;
-    let result = scan(&files, &src, &tmp.join("out"), fail_on);
+    let baseline = match baseline {
+        Some(b) => Some(b.to_path_buf()),
+        None => default_baseline().filter(|p| p.is_file()),
+    };
+    let result = scan(&files, &src, &tmp.join("out"), fail_on, baseline.as_deref())
+        .map(|summary| report(&summary, files.len()));
     let _ = fs::remove_dir_all(&tmp);
     result
 }
 
-fn scan(files: &[String], src: &Path, out: &Path, fail_on: &str) -> Result<u8> {
+/// `.redguard/reddog-baseline.json` at the repository root.
+fn default_baseline() -> Option<PathBuf> {
+    let top = String::from_utf8(git(&["rev-parse", "--show-toplevel"]).ok()?).ok()?;
+    Some(Path::new(top.trim()).join(BASELINE))
+}
+
+const BASELINE: &str = ".redguard/reddog-baseline.json";
+
+/// Scan every tracked file as staged and save the reddog report as the
+/// baseline: findings already in the repository stop blocking commits, new
+/// ones still do.
+pub fn baseline(output: Option<&Path>) -> Result<u8> {
+    if !reddog_available() {
+        bail!("reddog is not installed (https://github.com/dek1billiontoken/reddog)");
+    }
+    let out_path = match output {
+        Some(p) => p.to_path_buf(),
+        None => default_baseline().context("not inside a git repository")?,
+    };
+    let listed = String::from_utf8(git(&["ls-files", "-z"])?)?;
+    let files: Vec<String> = listed
+        .split('\0')
+        .filter(|f| !f.is_empty() && !f.starts_with(".redguard/"))
+        .map(String::from)
+        .collect();
+    let tmp = std::env::temp_dir().join(format!("redguard-base-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let src = tmp.join("src");
+    fs::create_dir_all(&src)?;
+    let result = (|| -> Result<u8> {
+        let summary = scan(&files, &src, &tmp.join("out"), "critical", None)?;
+        let report = summary["reports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|p| p.ends_with("reddog-report.json"))
+            .context("reddog did not write reddog-report.json")?;
+        if let Some(dir) = out_path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::copy(report, &out_path)?;
+        let active = summary["summary"]["active"].as_u64().unwrap_or(0);
+        println!(
+            "redguard: baseline of {active} active finding(s) from {} file(s) saved to {}; commit it so the hook only blocks new findings",
+            files.len(),
+            out_path.display()
+        );
+        Ok(0)
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    result
+}
+
+fn scan(
+    files: &[String],
+    src: &Path,
+    out: &Path,
+    fail_on: &str,
+    baseline: Option<&Path>,
+) -> Result<Value> {
     export_staged(files, src)?;
     let mut cmd = Command::new("reddog");
     cmd.args([
@@ -134,6 +199,10 @@ fn scan(files: &[String], src: &Path, out: &Path, fail_on: &str) -> Result<u8> {
     if cfg.is_file() {
         cmd.arg("--config").arg(cfg);
     }
+    // Findings recorded with `redguard hook baseline` no longer block.
+    if let Some(b) = baseline {
+        cmd.arg("--baseline").arg(b);
+    }
     let output = cmd.output().context("running reddog")?;
     let summary: Value = serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
@@ -141,7 +210,7 @@ fn scan(files: &[String], src: &Path, out: &Path, fail_on: &str) -> Result<u8> {
             String::from_utf8_lossy(&output.stderr).trim()
         )
     })?;
-    Ok(report(&summary, files.len()))
+    Ok(summary)
 }
 
 /// Prints what blocks the commit; 1 when the gate failed, else 0.

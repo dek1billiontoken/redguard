@@ -38,6 +38,7 @@ pre-commit hook ต้องมี [reddog](https://github.com/dek1billiontoken/
 
 ```bash
 redguard hook install                      # ใน repo ของคุณ
+redguard hook baseline                     # repo เดิมที่มีปัญหาอยู่แล้ว: บันทึกไว้ ให้บล็อกเฉพาะของใหม่ (commit ไฟล์ .redguard/reddog-baseline.json)
 redguard check-pkg pip reqeusts            # BLOCK: เลียนแบบ "requests"
 redguard check-lock                        # ทุกเวอร์ชันใน lock file ของโปรเจกต์
 redguard check-ci                          # workflow ใน .github/workflows
