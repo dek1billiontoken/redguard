@@ -2,7 +2,8 @@
 //! check that `check-pkg` shares.
 //!
 //! - Malware and known vulnerabilities for every locked version, through
-//!   OSV's batch API.
+//!   OSV's batch API. Malware: `MAL-*` ids, and GHSA records of the
+//!   malicious-code CWEs or titled as malware.
 //! - Release age: a version published less than `--min-age` ago blocks.
 //!   The 2026 npm/PyPI worms (CanisterWorm, TanStack, Miasma, ChainDrop)
 //!   pushed malicious versions of real packages that were caught within
@@ -13,7 +14,7 @@
 //!
 //! A lookup that fails is never a pass (exit 3).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +27,23 @@ use serde_json::{Value, json};
 use crate::lockfile::{self, Dep};
 
 const OSV_BATCH: &str = "https://api.osv.dev/v1/querybatch";
+const OSV_VULN: &str = "https://api.osv.dev/v1/vulns";
+/// The CWE "malicious code" family: embedded malicious code, trojan,
+/// virus/worm, trapdoor, logic bomb, spyware.
+const MALICIOUS_CWES: [&str; 7] = [
+    "CWE-506", "CWE-507", "CWE-508", "CWE-509", "CWE-510", "CWE-511", "CWE-512",
+];
+/// How GitHub's malware advisories that predate `MAL-*` ids are titled
+/// ("Malicious Package in x", "x is malware"). "malicious" alone is not
+/// enough: "a malicious website can …" is an ordinary vulnerability.
+const MALWARE_PHRASES: [&str; 6] = [
+    "malicious package in",
+    "malicious code in",
+    "is malware",
+    "contains malware",
+    "embedded malware",
+    "malware in ",
+];
 const NPM: &str = "https://registry.npmjs.org";
 const PYPI: &str = "https://pypi.org/pypi";
 /// Registry documents of popular npm packages run to tens of MB.
@@ -278,6 +296,48 @@ pub fn osv_batch(agent: &ureq::Agent, deps: &[Dep]) -> Result<Vec<Vec<String>>> 
     Ok(out)
 }
 
+/// An OSV record that describes malware rather than a bug: a `MAL-*` id, a
+/// CWE of the malicious-code family, or a summary that says so. Hundreds of
+/// npm malware advisories (crossenv, the 2025 color-string takeover) exist
+/// only as GHSA records marked CWE-506.
+pub fn is_malware(v: &Value) -> bool {
+    if v["id"].as_str().is_some_and(|i| i.starts_with("MAL-")) {
+        return true;
+    }
+    let cwe = v["database_specific"]["cwe_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|c| MALICIOUS_CWES.contains(&c));
+    let summary = v["summary"].as_str().unwrap_or("").to_lowercase();
+    cwe || MALWARE_PHRASES.iter().any(|p| summary.contains(p))
+}
+
+/// Of the advisory ids OSV matched, those that are malware: `MAL-*` by id,
+/// the rest by fetching their records.
+fn malware_ids(agent: &ureq::Agent, ids: &[Vec<String>]) -> Result<BTreeSet<String>> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    let mut other: BTreeSet<&str> = BTreeSet::new();
+    for id in ids.iter().flatten() {
+        if id.starts_with("MAL-") {
+            out.insert(id.clone());
+        } else {
+            other.insert(id);
+        }
+    }
+    let other: Vec<&str> = other.into_iter().collect();
+    let records = parallel(&other, |id| {
+        get_json(agent, &format!("{OSV_VULN}/{id}"), None)
+    });
+    for (id, rec) in other.iter().zip(records) {
+        if rec?.is_some_and(|v| is_malware(&v)) {
+            out.insert(id.to_string());
+        }
+    }
+    Ok(out)
+}
+
 /// `name` matches an `--allow-new` entry: exact, or a prefix ending in `*`
 /// (`@typescript/*`).
 fn allowed_new(allow: &[String], name: &str) -> bool {
@@ -374,11 +434,11 @@ pub fn analyze(deps: &[Dep], min_age: i64, allow_new: &[String], offline: bool, 
         return;
     }
     let agent = agent();
-    match osv_batch(&agent, deps) {
-        Ok(ids) => {
+    match osv_batch(&agent, deps).and_then(|ids| Ok((malware_ids(&agent, &ids)?, ids))) {
+        Ok((malicious, ids)) => {
             for (d, ids) in deps.iter().zip(ids) {
                 let (mal, vul): (Vec<String>, Vec<String>) =
-                    ids.into_iter().partition(|i| i.starts_with("MAL-"));
+                    ids.into_iter().partition(|i| malicious.contains(i));
                 if !mal.is_empty() {
                     r.malware.push(finding(d, mal.join(", ")));
                 }
@@ -559,6 +619,28 @@ mod tests {
         assert!(allowed_new(&a, "@typescript/typescript-linux-x64"));
         assert!(!allowed_new(&a, "typescript-eslint"), "exact unless *");
         assert!(!allowed_new(&[], "x"));
+    }
+
+    #[test]
+    fn malware_records() {
+        let mal = [
+            json!({"id": "MAL-2025-46969"}),
+            json!({"id": "GHSA-c2m4-w5hm-vqjw", "summary": "crossenv is malware"}),
+            json!({"id": "GHSA-x", "summary": "Malicious Package in cal_rd"}),
+            json!({"id": "GHSA-y", "summary": "Backdoor", "database_specific": {"cwe_ids": ["CWE-506"]}}),
+        ];
+        for v in &mal {
+            assert!(is_malware(v), "{v}");
+        }
+        let not = [
+            json!({"id": "GHSA-a", "summary": "Opening a malicious website while running a dev server leaks code", "database_specific": {"cwe_ids": ["CWE-200"]}}),
+            json!({"id": "GHSA-b", "summary": "Denial of service via malicious Content-Type"}),
+            json!({"id": "GHSA-c", "summary": "contains hidden functionality", "database_specific": {"cwe_ids": ["CWE-912"]}}),
+            json!({"id": "PYSEC-1"}),
+        ];
+        for v in &not {
+            assert!(!is_malware(v), "{v}");
+        }
     }
 
     #[test]

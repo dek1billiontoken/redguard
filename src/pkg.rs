@@ -223,13 +223,20 @@ fn canonical_eco(eco: &str) -> Result<&'static str> {
 }
 
 struct Advisories {
+    /// Malware that affects the version asked about, or every version.
     malware: Vec<String>,
+    /// Malware in only some versions, when no version was given: the
+    /// takeover releases of a real package (chalk 5.6.1).
+    malware_some: Vec<String>,
     vulns: Vec<String>,
 }
 
-fn classify(resp: &Value) -> Advisories {
-    let mut malware = Vec::new();
-    let mut vulns = Vec::new();
+fn classify(resp: &Value, name: &str, version_given: bool) -> Advisories {
+    let mut a = Advisories {
+        malware: Vec::new(),
+        malware_some: Vec::new(),
+        vulns: Vec::new(),
+    };
     for v in resp["vulns"].as_array().into_iter().flatten() {
         let id = v["id"].as_str().unwrap_or("?").to_string();
         let summary = v["summary"].as_str().unwrap_or("").to_string();
@@ -238,13 +245,48 @@ fn classify(resp: &Value) -> Advisories {
         } else {
             format!("{id}: {summary}")
         };
-        if id.starts_with("MAL-") {
-            malware.push(line);
+        if !supply::is_malware(v) {
+            a.vulns.push(line);
+        } else if version_given || affects_all_versions(v, name) {
+            a.malware.push(line);
         } else {
-            vulns.push(line);
+            let versions: Vec<&str> = v["affected"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|x| x["package"]["name"].as_str() == Some(name))
+                .flat_map(|x| x["versions"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .take(5)
+                .collect();
+            a.malware_some.push(if versions.is_empty() {
+                line
+            } else {
+                format!("{line} ({})", versions.join(", "))
+            });
         }
     }
-    Advisories { malware, vulns }
+    a
+}
+
+/// The advisory covers every version of `name`: a range from 0 that never
+/// ends, as for a package that was malware from the start.
+fn affects_all_versions(v: &Value, name: &str) -> bool {
+    v["affected"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["package"]["name"].as_str() == Some(name))
+        .flat_map(|a| a["ranges"].as_array().into_iter().flatten())
+        .any(|r| {
+            let events: Vec<&Value> = r["events"].as_array().into_iter().flatten().collect();
+            events.iter().any(|e| e["introduced"].as_str() == Some("0"))
+                && !events.iter().any(|e| {
+                    e.get("fixed").is_some()
+                        || e.get("last_affected").is_some()
+                        || e.get("limit").is_some()
+                })
+        })
 }
 
 fn query_osv(eco: &str, name: &str, version: Option<&str>) -> Result<Value> {
@@ -281,9 +323,15 @@ pub fn check(
     } else {
         match query_osv(eco, name, version) {
             Ok(resp) => {
-                let adv = classify(&resp);
+                let adv = classify(&resp, name, version.is_some());
                 for m in &adv.malware {
                     println!("BLOCK  known malicious package: {m}");
+                }
+                for m in &adv.malware_some {
+                    println!("warn   malicious versions were published: {m}");
+                }
+                if !adv.malware_some.is_empty() {
+                    println!("note   pass --version to check the version you install");
                 }
                 block |= !adv.malware.is_empty();
                 let shown = adv.vulns.len().min(10);
@@ -391,10 +439,31 @@ mod tests {
             {"id": "GHSA-aaaa", "summary": "ReDoS"},
             {"id": "PYSEC-1"}
         ]});
-        let a = classify(&r);
+        let a = classify(&r, "x", true);
         assert_eq!(a.malware, vec!["MAL-2024-1: Malicious code in x"]);
         assert_eq!(a.vulns, vec!["GHSA-aaaa: ReDoS", "PYSEC-1"]);
-        assert!(classify(&json!({})).malware.is_empty());
+        assert!(classify(&json!({}), "x", false).malware.is_empty());
+    }
+
+    #[test]
+    fn malware_without_version() {
+        // A takeover release of a real package: only that version blocks.
+        let r = json!({"vulns": [
+            {"id": "MAL-2025-46969", "summary": "Malicious code in chalk (npm)",
+             "affected": [{"package": {"name": "chalk"}, "versions": ["5.6.1"]}]},
+            {"id": "MAL-2022-1", "summary": "Malicious code in chalk (npm)",
+             "affected": [{"package": {"name": "chalk"},
+                           "ranges": [{"events": [{"introduced": "0"}, {"last_affected": "1.0.1"}]}]}]}
+        ]});
+        let a = classify(&r, "chalk", false);
+        assert!(a.malware.is_empty());
+        assert_eq!(a.malware_some.len(), 2);
+        assert!(a.malware_some[0].ends_with("(5.6.1)"));
+        assert_eq!(classify(&r, "chalk", true).malware.len(), 2);
+        // Malware from the start: every version blocks.
+        let r = json!({"vulns": [{"id": "MAL-2024-9", "affected": [{"package": {"name": "crossenvv"},
+            "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}]}]}]}]});
+        assert_eq!(classify(&r, "crossenvv", false).malware.len(), 1);
     }
 
     #[test]

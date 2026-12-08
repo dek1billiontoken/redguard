@@ -34,7 +34,7 @@ enum Cmd {
         #[command(subcommand)]
         action: HookAction,
     },
-    /// Check a package before installing it: known malware (OSV MAL-*),
+    /// Check a package before installing it: known malware (OSV),
     /// look-alike names of popular packages, known vulnerabilities.
     CheckPkg {
         /// npm, PyPI, crates.io, RubyGems, Go, Maven, NuGet, Packagist

@@ -16,7 +16,7 @@ reddog finds what is already wrong. redguard stops new problems from getting in,
 | Command | Stage | What it does | Blocks? |
 | --- | --- | --- | --- |
 | `redguard hook install` | develop | git pre-commit hook: scans only the staged changes with reddog, offline | the commit, when it adds a secret or a high finding |
-| `redguard check-pkg <eco> <name>` | develop | before installing: known malware (OSV `MAL-*`), look-alike names of popular packages, known CVEs, a release younger than 3 days | exit 1 on malware, a look-alike or a too-new release |
+| `redguard check-pkg <eco> <name>` | develop | before installing: known malware (OSV), look-alike names of popular packages, known CVEs, a release younger than 3 days | exit 1 on malware, a look-alike or a too-new release |
 | `redguard check-lock` | develop, CI | every version pinned in your lock files: known malware, known CVEs, releases younger than 3 days (npm, PyPI), packages that run install scripts | exit 1 on malware or a too-new release |
 | `redguard check-ci` | develop, CI | risky GitHub Actions workflows: `pull_request_target` running PR code, script injection from issue/PR text, unpinned actions, no `permissions:` | exit 1 on a HIGH finding (`--strict`: on warnings too) |
 | `redguard fim init` / `fim check` | run | file integrity: SHA-256, size and mode of watched files, then what changed | with `--enforce`: freezes (or kills) processes running an added/modified file |
@@ -59,7 +59,7 @@ redguard check-pkg npm lodash --version 4.17.15
 # ok     npm lodash: no malware or look-alike found
 ```
 
-Ecosystems: `npm`, `pip`/`PyPI`, `cargo`/`crates.io`, `gem`/`RubyGems`, `go`, `maven`, `nuget`, `composer`/`Packagist`. Look-alike detection covers the most installed npm, PyPI, crates.io and RubyGems packages. `--offline` skips OSV and the registry (look-alike check only). If OSV or the registry can't be reached the result is exit 3, never a pass, because malware was not ruled out.
+Ecosystems: `npm`, `pip`/`PyPI`, `cargo`/`crates.io`, `gem`/`RubyGems`, `go`, `maven`, `nuget`, `composer`/`Packagist`. Look-alike detection covers the most installed npm, PyPI, crates.io and RubyGems packages. `--offline` skips OSV and the registry (look-alike check only). If OSV or the registry can't be reached the result is exit 3, never a pass, because malware was not ruled out. Without `--version`, malware published only as some versions of a real package (like chalk 5.6.1 in the September 2025 takeover) is a warning naming those versions; pass `--version` to check the one you install.
 
 For npm and PyPI it also asks the registry when the version (default: the latest) was published, and blocks one younger than `--min-age` (default `3d`; `0` turns it off):
 
@@ -75,7 +75,7 @@ The worms that hit npm and PyPI in 2025 and 2026 publish a poisoned release of a
 
 ```bash
 redguard check-lock                  # lock files in this directory
-# BLOCK  npm crossenv 6.1.1: known malicious (MAL-...)
+# BLOCK  npm chalk 5.6.1: known malicious (MAL-2025-46969)
 # BLOCK  PyPI boto3 1.44.20: published 7h ago, newer than --min-age 3d
 # BLOCK  npm accepts 1.3.9: published 8h ago, newer than --min-age 3d
 # warn   npm lodash 4.17.15: GHSA-..., GHSA-...     (known vulnerabilities)
@@ -84,7 +84,7 @@ redguard check-lock                  # lock files in this directory
 ```
 
 - Reads `package-lock.json`, `yarn.lock` (classic and berry), `pnpm-lock.yaml`, `requirements*.txt`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `Cargo.lock`, `composer.lock`, `Gemfile.lock`. Workspace, linked, git and URL entries are skipped and counted.
-- Blocks (exit 1): a version OSV lists as malware (`MAL-*`) in any ecosystem, or an npm/PyPI version younger than `--min-age` (default `3d`; `0` turns it off).
+- Blocks (exit 1): a version OSV lists as malware in any ecosystem (a `MAL-*` advisory, or a GitHub advisory of the malicious-code CWEs or titled as malware, like crossenv's), or an npm/PyPI version younger than `--min-age` (default `3d`; `0` turns it off).
 - Warns: known vulnerabilities, packages that run install scripts (where the lock file records it: npm, pnpm), and `requirements.txt` lines not pinned with `==`.
 - An urgent fix can't wait three days: `--allow-new lodash` (repeatable) lets that package through, `--allow-new '@types/*'` a whole scope.
 - `--offline` makes no network requests: install scripts and unpinned entries only.
