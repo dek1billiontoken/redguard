@@ -407,4 +407,6 @@ Panels read the last 32 MB of `--access-log` (default `/var/log/nginx/access.log
 cargo fmt && cargo clippy --all-targets && cargo test
 ```
 
+Releasing: set `version` in `Cargo.toml`, merge, then on GitHub open **Actions → release → Run workflow**. It tags the branch's head `v<version>`, builds the static binaries and publishes them with `install.sh` and `SHA256SUMS`. Pushing a `v*` tag, or publishing a release for a new `v*` tag on the website, does the same.
+
 Agent notes: [CLAUDE.md](CLAUDE.md). License: MIT.

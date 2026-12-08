@@ -1,24 +1,64 @@
 name: release
-# On a v* tag: static Linux binaries (x86_64, aarch64), install.sh and
-# SHA256SUMS on a GitHub release. install.sh downloads from the latest one.
+# Publishes static Linux binaries (x86_64, aarch64), install.sh and
+# SHA256SUMS as a GitHub release; install.sh downloads from the latest one.
+# Start it any of these ways:
+#   - Actions > release > Run workflow: the tag is created on the chosen
+#     branch's head, the version defaults to Cargo.toml's;
+#   - push a v* tag;
+#   - publish a release for a new v* tag on the website (the files are added).
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, e.g. v0.1.0 (empty: the one in Cargo.toml)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
 
 jobs:
   draft:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - name: Create a draft release
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Pick the version
+        id: tag
+        env:
+          INPUT: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          crate="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$REF_TYPE" = tag ]; then tag=$REF_NAME; else tag=${INPUT:-$crate}; fi
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::the version must look like v1.2.3, not $tag"
+            exit 1
+          fi
+          if [ "$tag" != "$crate" ]; then
+            echo "::error::$tag doesn't match Cargo.toml ($crate): change the version there first"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Create a draft release, or use the one made on the website
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "redguard $TAG" --generate-notes
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG exists: adding the files to it"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "redguard $TAG" --generate-notes
+          fi
 
   build:
     needs: draft
@@ -51,11 +91,11 @@ jobs:
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" ${{ matrix.asset }} --repo "$GITHUB_REPOSITORY"
+          TAG: ${{ needs.draft.outputs.tag }}
+        run: gh release upload "$TAG" ${{ matrix.asset }} --clobber --repo "$GITHUB_REPOSITORY"
 
   publish:
-    needs: build
+    needs: [draft, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -64,7 +104,7 @@ jobs:
       - name: Checksums, installer, publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.draft.outputs.tag }}
         run: |
           mkdir dist
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'redguard-*' --dir dist
@@ -72,5 +112,5 @@ jobs:
           cd dist
           sha256sum redguard-* install.sh > SHA256SUMS
           cat SHA256SUMS
-          gh release upload "$TAG" install.sh SHA256SUMS --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" install.sh SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
