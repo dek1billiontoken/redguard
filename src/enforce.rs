@@ -1,8 +1,8 @@
 //! Opt-in active response (`--enforce`) for `ssh-watch` and `fim check`.
 //!
-//! - `ssh-watch --enforce` bans offending IPs through fail2ban
-//!   (`fail2ban-client set <jail> banip <ip>`). fail2ban owns the ban: the
-//!   jail's `bantime` expires it, and `unbanip` reverses it.
+//! - `ssh-watch --enforce`, `web-watch --enforce` and `ban` ban IPs through
+//!   fail2ban (`fail2ban-client set <jail> banip <ip>`). fail2ban owns the
+//!   ban: the jail's `bantime` expires it, `unban` reverses it, `bans` lists.
 //! - `fim check --enforce` stops processes running an added or modified
 //!   file: SIGSTOP by default (frozen, memory kept for investigation,
 //!   reversible with `kill -CONT`), SIGKILL with `--signal kill`.
@@ -41,6 +41,32 @@ pub struct Opts {
     /// Append-only JSON-lines record of every action taken.
     #[arg(long, default_value = "/var/log/redguard-enforce.jsonl")]
     pub audit_log: PathBuf,
+}
+
+/// Options for `ban` and `unban`, which always act.
+#[derive(Args, Debug, Clone)]
+pub struct ManualOpts {
+    /// Print what would be done, do nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// IP or CIDR that may never be banned (repeatable). Loopback and the
+    /// SSH session running redguard are always allowed.
+    #[arg(long = "allow", value_name = "IP/CIDR")]
+    pub allow: Vec<String>,
+    /// Append-only JSON-lines record of every action taken.
+    #[arg(long, default_value = "/var/log/redguard-enforce.jsonl")]
+    pub audit_log: PathBuf,
+}
+
+impl ManualOpts {
+    pub fn opts(&self) -> Opts {
+        Opts {
+            enforce: true,
+            dry_run: self.dry_run,
+            allow: self.allow.clone(),
+            audit_log: self.audit_log.clone(),
+        }
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,24 +234,36 @@ fn now() -> u64 {
 
 // ---------------------------------------------------------------- runner
 
-/// Runs one command. Swappable in tests so nothing real is executed.
+/// Runs one command and returns its stdout. Swappable in tests so nothing
+/// real is executed.
 pub trait Runner {
-    fn run(&mut self, argv: &[String]) -> Result<()>;
+    fn run(&mut self, argv: &[String]) -> Result<String>;
 }
 
 pub struct System;
 
 impl Runner for System {
-    fn run(&mut self, argv: &[String]) -> Result<()> {
+    fn run(&mut self, argv: &[String]) -> Result<String> {
         let out = Command::new(&argv[0])
             .args(&argv[1..])
             .output()
             .with_context(|| format!("running {}", argv[0]))?;
         if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            bail!("{} failed: {}", argv.join(" "), err.trim());
+            // fail2ban-client puts the useful line ("Sorry but the jail …
+            // does not exist") on stdout and only "NOK" on stderr.
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let msg: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            bail!("{} ({})", msg.join("; "), out.status);
         }
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 }
 
@@ -244,16 +282,21 @@ fn execute(actions: &[Action], dry_run: bool, audit: &mut Audit, r: &mut dyn Run
     for a in actions {
         let cmd = a.argv.join(" ");
         if dry_run {
-            println!("DRY-RUN   {cmd}    # {}", a.reason);
+            eprintln!("DRY-RUN   {cmd}    # {}", a.reason);
             continue;
         }
         let res = r.run(&a.argv);
         let err = res.as_ref().err().map(|e| format!("{e:#}"));
         match &err {
-            None => println!("ENFORCED  {cmd}    # undo: {}", a.undo),
+            None => eprintln!("ENFORCED  {cmd}    # undo: {}", a.undo),
             Some(e) => {
                 failed += 1;
                 eprintln!("FAILED    {cmd}: {e}");
+                if e.contains("does not exist") && a.argv[0] == "fail2ban-client" {
+                    eprintln!(
+                        "          create the jail first: see \"fail2ban jail\" in the redguard README"
+                    );
+                }
             }
         }
         let rec = Record {
@@ -275,25 +318,25 @@ fn execute(actions: &[Action], dry_run: bool, audit: &mut Audit, r: &mut dyn Run
 
 // ---------------------------------------------------------------- ssh bans
 
-/// `(ip, failures)` pairs to ban, skipping allowlisted IPs (reported).
+/// Bans `(ip, reason)` pairs in `jail`, skipping allowlisted IPs (reported).
 pub fn ban_ips(
-    offenders: &[(String, usize)],
+    targets: &[(String, String)],
     jail: &str,
     opts: &Opts,
     runner: &mut dyn Runner,
 ) -> Result<u8> {
     let list = allowlist(&opts.allow)?;
     let mut actions = Vec::new();
-    for (ip_s, failures) in offenders {
+    for (ip_s, reason) in targets {
         let ip: IpAddr = ip_s.parse().with_context(|| format!("bad IP {ip_s}"))?;
         if allowed(&list, ip) {
-            println!("SKIPPED   {ip_s} is allowlisted ({failures} failures)");
+            eprintln!("SKIPPED   {ip_s} is allowlisted ({reason})");
             continue;
         }
         actions.push(Action {
             kind: "ban",
             target: ip_s.clone(),
-            reason: format!("{failures} failed SSH logins"),
+            reason: reason.clone(),
             argv: ["fail2ban-client", "set", jail, "banip", ip_s]
                 .map(String::from)
                 .to_vec(),
@@ -306,6 +349,133 @@ pub fn ban_ips(
     let mut audit = Audit::open(&opts.audit_log, opts.dry_run)?;
     let failed = execute(&actions, opts.dry_run, &mut audit, runner);
     Ok(if failed > 0 { 3 } else { 0 })
+}
+
+/// `redguard ban`: like `ban_ips`, but an allowlisted IP is an error rather
+/// than a skip, since a person asked for it by name.
+pub fn manual_ban(
+    ips: &[String],
+    reason: &str,
+    jail: &str,
+    opts: &Opts,
+    runner: &mut dyn Runner,
+) -> Result<u8> {
+    let list = allowlist(&opts.allow)?;
+    for ip_s in ips {
+        let ip: IpAddr = ip_s.parse().with_context(|| format!("bad IP {ip_s}"))?;
+        if allowed(&list, ip) {
+            bail!("{ip_s} is allowlisted (loopback, your SSH session or --allow); nothing banned");
+        }
+    }
+    let targets: Vec<(String, String)> = ips
+        .iter()
+        .map(|ip| (ip.clone(), reason.to_string()))
+        .collect();
+    ban_ips(&targets, jail, opts, runner)
+}
+
+/// Lifts bans in `jail`. Logged like a ban, with the ban as its undo.
+pub fn unban_ips(ips: &[String], jail: &str, opts: &Opts, runner: &mut dyn Runner) -> Result<u8> {
+    let mut actions = Vec::new();
+    for ip_s in ips {
+        let _: IpAddr = ip_s.parse().with_context(|| format!("bad IP {ip_s}"))?;
+        actions.push(Action {
+            kind: "unban",
+            target: ip_s.clone(),
+            reason: "manual unban".into(),
+            argv: ["fail2ban-client", "set", jail, "unbanip", ip_s]
+                .map(String::from)
+                .to_vec(),
+            undo: format!("fail2ban-client set {jail} banip {ip_s}"),
+        });
+    }
+    let mut audit = Audit::open(&opts.audit_log, opts.dry_run)?;
+    let failed = execute(&actions, opts.dry_run, &mut audit, runner);
+    Ok(if failed > 0 { 3 } else { 0 })
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Ban {
+    pub ip: String,
+    /// Why redguard banned it, from the audit log; None if banned elsewhere.
+    pub reason: Option<String>,
+    /// Unix time of that ban.
+    pub since: Option<u64>,
+}
+
+/// IPs in `Banned IP list:` of `fail2ban-client status <jail>`.
+fn parse_status(out: &str) -> Vec<String> {
+    out.lines()
+        .find_map(|l| l.split_once("Banned IP list:"))
+        .map(|(_, ips)| ips.split_whitespace().map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// Latest successful redguard ban per IP: `ip -> (reason, ts)`.
+fn audit_reasons(audit_log: &Path) -> std::collections::HashMap<String, (String, u64)> {
+    let mut m = std::collections::HashMap::new();
+    let Ok(text) = fs::read_to_string(audit_log) else {
+        return m;
+    };
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["action"] == "ban"
+            && v["ok"] == true
+            && let (Some(ip), Some(reason), Some(ts)) =
+                (v["target"].as_str(), v["reason"].as_str(), v["ts"].as_u64())
+        {
+            m.insert(ip.to_string(), (reason.to_string(), ts));
+        }
+    }
+    m
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s ago"),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
+    }
+}
+
+/// Currently banned IPs in `jail`, with redguard's reason where it has one.
+pub fn list_bans(jail: &str, audit_log: &Path, json: bool, runner: &mut dyn Runner) -> Result<u8> {
+    let out = runner.run(&["fail2ban-client", "status", jail].map(String::from))?;
+    let reasons = audit_reasons(audit_log);
+    let bans: Vec<Ban> = parse_status(&out)
+        .into_iter()
+        .map(|ip| {
+            let r = reasons.get(&ip);
+            Ban {
+                reason: r.map(|(reason, _)| reason.clone()),
+                since: r.map(|(_, ts)| *ts),
+                ip,
+            }
+        })
+        .collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&bans)?);
+    } else if bans.is_empty() {
+        println!("no IP banned in jail {jail}");
+    } else {
+        let t = now();
+        for b in &bans {
+            let when = b
+                .since
+                .map_or_else(String::new, |s| ago(t.saturating_sub(s)));
+            println!(
+                "{:<40} {:>8}  {}",
+                b.ip,
+                when,
+                b.reason.as_deref().unwrap_or("(not banned by redguard)")
+            );
+        }
+        println!("\nundo: redguard unban --jail {jail} <ip>");
+    }
+    Ok(0)
 }
 
 // ---------------------------------------------------------------- processes
@@ -403,7 +573,7 @@ pub fn signal_processes(
 ) -> Result<u8> {
     let hits = processes_running(proc_root, files);
     if hits.is_empty() {
-        println!("no running process uses an added or modified file");
+        eprintln!("no running process uses an added or modified file");
         return Ok(0);
     }
     let actions: Vec<Action> = hits
@@ -440,11 +610,20 @@ mod tests {
     struct Fake {
         ran: Vec<String>,
         fail: bool,
+        out: String,
+    }
+
+    fn t(ip: &str) -> (String, String) {
+        (ip.to_string(), "test".to_string())
     }
     impl Runner for Fake {
-        fn run(&mut self, argv: &[String]) -> Result<()> {
+        fn run(&mut self, argv: &[String]) -> Result<String> {
             self.ran.push(argv.join(" "));
-            if self.fail { bail!("boom") } else { Ok(()) }
+            if self.fail {
+                bail!("boom")
+            } else {
+                Ok(self.out.clone())
+            }
         }
     }
 
@@ -483,11 +662,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let o = opts(dir.path(), &["198.51.100.0/24"], false);
         let mut r = Fake::default();
-        let offenders = vec![
-            ("203.0.113.9".to_string(), 7),
-            ("198.51.100.4".to_string(), 9),
-            ("127.0.0.1".to_string(), 50),
-        ];
+        let offenders = vec![t("203.0.113.9"), t("198.51.100.4"), t("127.0.0.1")];
         assert_eq!(ban_ips(&offenders, "sshd", &o, &mut r).unwrap(), 0);
         assert_eq!(r.ran, vec!["fail2ban-client set sshd banip 203.0.113.9"]);
         let log = fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
@@ -501,7 +676,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let o = opts(dir.path(), &[], true);
         let mut r = Fake::default();
-        let offenders = vec![("203.0.113.9".to_string(), 7)];
+        let offenders = vec![t("203.0.113.9")];
         assert_eq!(ban_ips(&offenders, "sshd", &o, &mut r).unwrap(), 0);
         assert!(r.ran.is_empty());
         assert!(!dir.path().join("audit.jsonl").exists());
@@ -515,7 +690,7 @@ mod tests {
             fail: true,
             ..Default::default()
         };
-        let offenders = vec![("203.0.113.9".to_string(), 7)];
+        let offenders = vec![t("203.0.113.9")];
         assert_eq!(ban_ips(&offenders, "sshd", &o, &mut r).unwrap(), 3);
         let log = fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
         assert!(log.contains("\"ok\":false"));
@@ -527,7 +702,7 @@ mod tests {
         let mut o = opts(dir.path(), &[], false);
         o.audit_log = dir.path().join("missing-dir").join("audit.jsonl");
         let mut r = Fake::default();
-        let offenders = vec![("203.0.113.9".to_string(), 7)];
+        let offenders = vec![t("203.0.113.9")];
         assert!(ban_ips(&offenders, "sshd", &o, &mut r).is_err());
         assert!(r.ran.is_empty());
     }
@@ -586,6 +761,42 @@ mod tests {
         );
         let log = fs::read_to_string(p.join("audit.jsonl")).unwrap();
         assert!(log.contains("kill -CONT 100"));
+    }
+
+    #[test]
+    fn unban_and_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let o = opts(dir.path(), &[], false);
+        let mut r = Fake::default();
+        ban_ips(&[t("203.0.113.9")], "redguard", &o, &mut r).unwrap();
+        assert_eq!(
+            unban_ips(&["198.51.100.4".into()], "redguard", &o, &mut r).unwrap(),
+            0
+        );
+        assert_eq!(
+            r.ran[1],
+            "fail2ban-client set redguard unbanip 198.51.100.4"
+        );
+        assert!(unban_ips(&["nope".into()], "redguard", &o, &mut r).is_err());
+        assert!(
+            manual_ban(&["127.0.0.1".into()], "x", "redguard", &o, &mut r).is_err(),
+            "allowlisted by name is an error"
+        );
+        assert_eq!(r.ran.len(), 2, "and nothing ran");
+
+        r.out = "Status for the jail: redguard\n`- Actions\n   `- Banned IP list:\t203.0.113.9 192.0.2.7\n".into();
+        assert_eq!(
+            parse_status(&r.out),
+            vec!["203.0.113.9".to_string(), "192.0.2.7".to_string()]
+        );
+        let reasons = audit_reasons(&o.audit_log);
+        assert_eq!(reasons["203.0.113.9"].0, "test");
+        assert!(!reasons.contains_key("198.51.100.4"), "unban is not a ban");
+        assert_eq!(
+            list_bans("redguard", &o.audit_log, true, &mut r).unwrap(),
+            0
+        );
+        assert_eq!(parse_status("no list here"), Vec::<String>::new());
     }
 
     #[test]

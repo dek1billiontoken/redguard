@@ -11,7 +11,7 @@
 
 ---
 
-reddog finds what is already wrong. redguard stops new problems from getting in, and tells you when a running machine looks attacked. Runtime checks **report by default**. Add `--enforce` and they act: `ssh-watch` bans attacking IPs through fail2ban, `fim check` freezes processes running a dropped or changed binary. redguard never edits or deletes files.
+reddog finds what is already wrong. redguard stops new problems from getting in, and tells you when a running machine looks attacked. Runtime checks **report by default**. Add `--enforce` and they act: `ssh-watch` and `web-watch` ban attacking IPs through fail2ban, `fim check` freezes processes running a dropped or changed binary. Add `--follow` and they watch the log live, banning within a second. redguard never edits or deletes files.
 
 | Command | Stage | What it does | Blocks? |
 | --- | --- | --- | --- |
@@ -19,6 +19,8 @@ reddog finds what is already wrong. redguard stops new problems from getting in,
 | `redguard check-pkg <eco> <name>` | develop | before installing: known malware (OSV `MAL-*`), look-alike names of popular packages, known CVEs | exit 1 on malware or a look-alike |
 | `redguard fim init` / `fim check` | run | file integrity: SHA-256, size and mode of watched files, then what changed | with `--enforce`: freezes (or kills) processes running an added/modified file |
 | `redguard ssh-watch` | run | repeated failed SSH logins per IP from an auth log | with `--enforce`: bans the IPs through fail2ban |
+| `redguard web-watch` | run | attacks on a website from an nginx/Apache access log: SQL injection, XSS, path traversal, command injection, Log4Shell, probes for `.env`/`.git`, scanners, login brute force, 404 floods | with `--enforce`: bans the IPs through fail2ban |
+| `redguard ban` / `unban` / `bans` | run | ban or lift a ban by hand, list who is banned and why | yes, through fail2ban |
 
 ## Install
 
@@ -72,9 +74,16 @@ sudo redguard ssh-watch --log /var/log/auth.log --threshold 5
 
 ## Run: stop attacks (`--enforce`)
 
-Automated attack tools move from first probe to admin access in hours, faster than a person reads alerts. `--enforce` lets redguard act on what it finds, run from a timer every minute:
+Automated attack tools move from first probe to admin access in hours, faster than a person reads alerts. `--enforce` lets redguard act on what it finds. Run it from a timer, or with `--follow` as a service (below) to react within a second:
 
 ```bash
+# Ban IPs attacking the website (needs the all-ports "redguard" jail below)
+sudo redguard web-watch --log /var/log/nginx/access.log --enforce --dry-run   # see the plan
+sudo redguard web-watch --log /var/log/nginx/access.log --enforce
+# 203.0.113.9      3 requests  sqli 3
+#     /item?id=1%27%20UNION%20SELECT%20password%20FROM%20users--
+# ENFORCED  fail2ban-client set redguard banip 203.0.113.9    # undo: fail2ban-client set redguard unbanip 203.0.113.9
+
 # Ban SSH brute-forcers through fail2ban (its jail's bantime expires the ban)
 sudo redguard ssh-watch --log /var/log/auth.log --enforce --dry-run --allow 10.0.0.0/8   # see the plan
 sudo redguard ssh-watch --log /var/log/auth.log --enforce --allow 10.0.0.0/8
@@ -96,6 +105,78 @@ Safeguards:
 
 Needs root and, for bans, fail2ban with the jail enabled.
 
+`web-watch` reports an IP after `--threshold` attack requests (default 3), `--login-threshold` POSTs to a login path (default 10; set your own with `--login-path /my/login`) or `--error-threshold` 400/404 responses (default 50). Query values named like `token`, `key`, `pass`, `session` are masked in what it prints.
+
+### Ban, unban, list
+
+```bash
+sudo redguard ban 203.0.113.9 --reason "seen in threat report"
+sudo redguard bans
+# 203.0.113.9        2m ago  web: sqli 3
+# 198.51.100.4       5m ago  3 failed SSH logins in 600s
+sudo redguard unban 198.51.100.4
+```
+
+All three use the `redguard` jail unless given `--jail` (`ssh-watch` defaults to `sshd`). `ban` refuses an allowlisted IP; `unban` and `ban` go in the audit log like any other action.
+
+### fail2ban jail
+
+The `sshd` jail most installs ship only blocks port 22. For `web-watch` and `ban`, add a jail that blocks every port and is fed only by redguard. Tested with fail2ban 1.0.2:
+
+```ini
+# /etc/fail2ban/filter.d/redguard.conf
+[Definition]
+failregex =
+```
+
+```ini
+# /etc/fail2ban/jail.d/redguard.local
+[redguard]
+enabled   = true
+filter    = redguard
+backend   = polling
+logpath   = /dev/null
+banaction = %(banaction_allports)s
+bantime   = 1h
+# ban repeat offenders longer each time
+bantime.increment = true
+```
+
+Then `sudo systemctl reload fail2ban` and check with `sudo fail2ban-client status redguard`.
+
+### Live: `--follow` as a service
+
+`--follow` starts at the end of the log, so old lines aren't acted on again, follows log rotation, and counts per IP over `--window` seconds (default 600), acting once per IP per window. In testing, an IP was banned 0.4 s after its third attack request reached the log.
+
+```ini
+# /etc/systemd/system/redguard-web.service
+[Unit]
+Description=redguard web-watch
+After=fail2ban.service nginx.service
+
+[Service]
+ExecStart=/usr/local/bin/redguard web-watch --log /var/log/nginx/access.log --follow --enforce --allow 10.0.0.0/8
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Make one for `ssh-watch --follow --enforce` too, then `sudo systemctl enable --now redguard-web`.
+
+### Layers
+
+redguard reads logs, so it acts on an attacker *after* their first requests were served. To stop the first request, and to keep data from leaving, add layers in front of and behind it:
+
+| Layer | Use | Stops |
+| --- | --- | --- |
+| In front | a CDN (e.g. Cloudflare) | DDoS, bots, rate limits before traffic reaches you |
+| At the web server | ModSecurity or Coraza with the OWASP Core Rule Set | SQLi, XSS and similar on the first request |
+| Ban engine | redguard `--follow --enforce`, or CrowdSec with its community blocklist | repeat attackers, brute force, scanners |
+| Host | default-deny firewall, key-only SSH, redguard `fim --enforce` | open ports, dropped backdoors |
+| Data | least-privilege database users, outbound (egress) firewall, MFA | stolen data leaving even after a break-in |
+| Development | redguard `hook` and `check-pkg` | the vulnerability never shipping |
+
 ## Exit codes
 
 | Code | Meaning |
@@ -110,7 +191,9 @@ Needs root and, for bans, fail2ban with the jail enabled.
 - Look-alike detection compares against a built-in list of popular names; a miss only means no warning.
 - File integrity sees changes between two checks, not who made them or when. Keep the baseline where an attacker on the host can't rewrite it.
 - `ssh-watch` reads OpenSSH log lines (`Failed password`, `Failed publickey`, `Invalid user`). It sees only SSH on this host, not attacks on web logins or cloud accounts.
-- `ssh-watch --enforce` counts the whole log each run, so an IP still in today's log is banned again after its ban expires.
+- Without `--follow`, `ssh-watch --enforce` and `web-watch --enforce` count the whole log each run, so an IP still in today's log is banned again after its ban expires. `--follow` doesn't.
+- `web-watch` matches known payload patterns in the URL-decoded request line; it doesn't see POST bodies and misses heavier obfuscation. A WAF is the layer for that.
+- **Behind a CDN or reverse proxy**, the access log shows the proxy's IP unless the web server is told the real one (nginx `set_real_ip_from` and `real_ip_header`). Put the proxy's ranges in `--allow` so they are never banned, and know that a firewall ban on your server can't stop visitors who arrive through the CDN: ban those at the CDN.
 - `fim check --enforce` acts at the next check, not the instant a file changes: run it often. It can't tell which process *wrote* a file, only which runs it.
 
 ## Development

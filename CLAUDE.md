@@ -10,7 +10,9 @@ cargo fmt && cargo clippy --all-targets && cargo test   # must stay warning-free
 - `src/pkg.rs` — `check-pkg`: look-alike names of popular packages (edit distance, separators) and OSV `MAL-*` advisories block; other advisories warn. An OSV failure is never a pass (exit 3).
 - `src/fim.rs` — file integrity baseline (SHA-256, size, mode); symlinks not followed.
 - `src/sshwatch.rs` — failed SSH logins per IP from an auth log.
-- `src/enforce.rs` — opt-in active response: `ssh-watch --enforce` bans via `fail2ban-client set <jail> banip`; `fim check --enforce` SIGSTOPs (or `--signal kill`) processes whose exe, or interpreter script, is an added/modified file. Commands run through the `Runner` trait so tests execute nothing.
+- `src/webwatch.rs` — attacks per IP from an nginx/Apache common/combined access log: attack patterns on the twice-URL-decoded request line and UA (SQLi, XSS, traversal, injection, secret probes, scanners), POSTs to login paths, 400/404 bursts. Sample targets printed with secret-looking query values masked.
+- `src/follow.rs` — `--follow`: `Tail` (starts at end, handles rotation/truncation, holds partial lines) and `Window` (sliding per-IP counts, one action per IP per window).
+- `src/enforce.rs` — opt-in active response: `ssh-watch`/`web-watch --enforce` and `ban`/`unban`/`bans` go through `fail2ban-client` (`web-watch`/`ban` default to an all-ports `redguard` jail, see README); `fim check --enforce` SIGSTOPs (or `--signal kill`) processes whose exe, or interpreter script, is an added/modified file. Commands run through the `Runner` trait so tests execute nothing.
 
 ## Invariants
 
