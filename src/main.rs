@@ -1,14 +1,18 @@
 //! redguard: keep vulnerabilities out while developing, notice attacks while
-//! running. Every runtime check only reports; nothing here changes a system
-//! on its own.
+//! running. Runtime checks report by default; `--enforce` (opt-in) bans
+//! through fail2ban or stops processes, with the safeguards in `enforce`.
 
+mod enforce;
 mod fim;
+mod follow;
 mod hook;
 mod pkg;
 mod sshwatch;
+mod webwatch;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
@@ -44,13 +48,89 @@ enum Cmd {
         #[command(subcommand)]
         action: FimAction,
     },
-    /// Report IPs with repeated failed SSH logins in an auth log.
+    /// Report IPs with repeated failed SSH logins in an auth log
+    /// (--enforce: ban them through fail2ban).
     SshWatch {
         #[arg(long, default_value = "/var/log/auth.log")]
         log: PathBuf,
         /// Failures from one IP before it is reported.
         #[arg(long, default_value_t = 5)]
         threshold: usize,
+        #[arg(long)]
+        json: bool,
+        /// Watch the log live and react to new lines within a second.
+        #[arg(long)]
+        follow: bool,
+        /// With --follow: seconds over which failures are counted.
+        #[arg(long, default_value_t = 600)]
+        window: u64,
+        /// fail2ban jail that --enforce bans into (its bantime sets expiry).
+        #[arg(long, default_value = "sshd")]
+        jail: String,
+        #[command(flatten)]
+        enforce: enforce::Opts,
+    },
+    /// Report IPs attacking a website, from an nginx/Apache access log
+    /// (--enforce: ban them through fail2ban).
+    WebWatch {
+        #[arg(long, default_value = "/var/log/nginx/access.log")]
+        log: PathBuf,
+        /// Attack requests (SQLi, XSS, traversal, injection, secret probes,
+        /// scanners) from one IP before it is reported.
+        #[arg(long, default_value_t = 3)]
+        threshold: usize,
+        /// POSTs to a login path from one IP before it is reported.
+        #[arg(long, default_value_t = 10)]
+        login_threshold: usize,
+        /// 400/404 responses to one IP before it is reported.
+        #[arg(long, default_value_t = 50)]
+        error_threshold: usize,
+        /// Login path to watch (repeatable; default: /login, /signin,
+        /// /wp-login.php, /xmlrpc.php, /api/login and similar).
+        #[arg(long = "login-path", value_name = "PATH")]
+        login_paths: Vec<String>,
+        #[arg(long)]
+        json: bool,
+        /// Watch the log live and react to new lines within a second.
+        #[arg(long)]
+        follow: bool,
+        /// With --follow: seconds over which requests are counted.
+        #[arg(long, default_value_t = 600)]
+        window: u64,
+        /// fail2ban jail that --enforce bans into; it must block all ports
+        /// (see "fail2ban jail" in the README).
+        #[arg(long, default_value = "redguard")]
+        jail: String,
+        #[command(flatten)]
+        enforce: enforce::Opts,
+    },
+    /// Ban IPs now, through fail2ban.
+    Ban {
+        #[arg(required = true, value_name = "IP")]
+        ips: Vec<String>,
+        #[arg(long, default_value = "redguard")]
+        jail: String,
+        /// Why, kept in the audit log and shown by `bans`.
+        #[arg(long, default_value = "manual ban")]
+        reason: String,
+        #[command(flatten)]
+        opts: enforce::ManualOpts,
+    },
+    /// Lift bans, through fail2ban.
+    Unban {
+        #[arg(required = true, value_name = "IP")]
+        ips: Vec<String>,
+        #[arg(long, default_value = "redguard")]
+        jail: String,
+        #[command(flatten)]
+        opts: enforce::ManualOpts,
+    },
+    /// List banned IPs in a jail, with the reason redguard banned them.
+    Bans {
+        #[arg(long, default_value = "redguard")]
+        jail: String,
+        #[arg(long, default_value = "/var/log/redguard-enforce.jsonl")]
+        audit_log: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -94,12 +174,18 @@ enum FimAction {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
-    /// Compare the paths in the baseline with what is on disk now.
+    /// Compare the paths in the baseline with what is on disk now
+    /// (--enforce: stop processes running an added or modified file).
     Check {
         #[arg(long, default_value = "redguard-fim.json")]
         baseline: PathBuf,
         #[arg(long)]
         json: bool,
+        /// With --enforce: stop (freeze, reversible) or kill.
+        #[arg(long, value_enum, default_value = "stop")]
+        signal: enforce::Signal,
+        #[command(flatten)]
+        enforce: enforce::Opts,
     },
 }
 
@@ -130,13 +216,74 @@ fn main() -> ExitCode {
             action: FimAction::Init { baseline, paths },
         } => fim::init(&baseline, &paths),
         Cmd::Fim {
-            action: FimAction::Check { baseline, json },
-        } => fim::check(&baseline, json),
+            action:
+                FimAction::Check {
+                    baseline,
+                    json,
+                    signal,
+                    enforce,
+                },
+        } => fim::check(&baseline, json, signal, &enforce),
         Cmd::SshWatch {
             log,
             threshold,
             json,
-        } => sshwatch::run(&log, threshold, json),
+            follow,
+            window,
+            jail,
+            enforce,
+        } => {
+            if follow {
+                let w = Duration::from_secs(window.max(1));
+                sshwatch::follow(&log, threshold.max(1), w, json, &jail, &enforce)
+            } else {
+                sshwatch::run(&log, threshold, json, &jail, &enforce)
+            }
+        }
+        Cmd::WebWatch {
+            log,
+            threshold,
+            login_threshold,
+            error_threshold,
+            mut login_paths,
+            json,
+            follow,
+            window,
+            jail,
+            enforce,
+        } => {
+            if login_paths.is_empty() {
+                login_paths = webwatch::DEFAULT_LOGIN_PATHS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+            }
+            let t = webwatch::Thresholds {
+                attack: threshold,
+                login: login_threshold,
+                error: error_threshold,
+            };
+            if follow {
+                let w = Duration::from_secs(window.max(1));
+                webwatch::follow(&log, t, &login_paths, w, json, &jail, &enforce)
+            } else {
+                webwatch::run(&log, t, &login_paths, json, &jail, &enforce)
+            }
+        }
+        Cmd::Ban {
+            ips,
+            jail,
+            reason,
+            opts,
+        } => enforce::manual_ban(&ips, &reason, &jail, &opts.opts(), &mut enforce::System),
+        Cmd::Unban { ips, jail, opts } => {
+            enforce::unban_ips(&ips, &jail, &opts.opts(), &mut enforce::System)
+        }
+        Cmd::Bans {
+            jail,
+            audit_log,
+            json,
+        } => enforce::list_bans(&jail, &audit_log, json, &mut enforce::System),
     };
     match r {
         Ok(code) => ExitCode::from(code),

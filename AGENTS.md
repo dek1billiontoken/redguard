@@ -10,10 +10,18 @@ cargo fmt && cargo clippy --all-targets && cargo test   # must stay warning-free
 - `src/pkg.rs` — `check-pkg`: look-alike names of popular packages (edit distance, separators) and OSV `MAL-*` advisories block; other advisories warn. An OSV failure is never a pass (exit 3).
 - `src/fim.rs` — file integrity baseline (SHA-256, size, mode); symlinks not followed.
 - `src/sshwatch.rs` — failed SSH logins per IP from an auth log.
+- `src/webwatch.rs` — attacks per IP from an nginx/Apache common/combined access log: attack patterns on the twice-URL-decoded request line and UA (SQLi, XSS, traversal, injection, secret probes, scanners), POSTs to login paths, 400/404 bursts. Sample targets printed with secret-looking query values masked.
+- `src/follow.rs` — `--follow`: `Tail` (starts at end, handles rotation/truncation, holds partial lines) and `Window` (sliding per-IP counts, one action per IP per window).
+- `src/enforce.rs` — opt-in active response: `ssh-watch`/`web-watch --enforce` and `ban`/`unban`/`bans` go through `fail2ban-client` (`web-watch`/`ban` default to an all-ports `redguard` jail, see README); `fim check --enforce` SIGSTOPs (or `--signal kill`) processes whose exe, or interpreter script, is an added/modified file. Commands run through the `Runner` trait so tests execute nothing.
 
 ## Invariants
 
-- Runtime checks only report. Never change a system (no firewall rules, no file edits, no process kills); print commands for a person to review instead.
+- Runtime checks report by default. Acting on a system happens only with `--enforce`, and only through `src/enforce.rs`, which keeps these safeguards:
+  - IP bans go through fail2ban (expiry is the jail's `bantime`; never write firewall rules directly).
+  - Never act on the allowlist: loopback, the SSH client in `SSH_CONNECTION`/`SSH_CLIENT`, every `--allow` IP/CIDR.
+  - Never signal PID 1, redguard itself or its parent. Never edit or delete files.
+  - Every action is appended to the audit log with its undo command; if the log can't be opened, do nothing.
+  - `--dry-run` acts on nothing. A failed action is reported (exit 3), never retried or escalated.
 - Exit codes: 0 clean, 1 blocked / found something, 3 error or check incomplete.
 - `check-pkg --offline` and `hook run` make no network requests.
 - Never print a full secret; findings come from reddog, which masks them.

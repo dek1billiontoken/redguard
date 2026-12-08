@@ -1,15 +1,19 @@
 //! Repeated failed SSH logins per source IP, read from an auth log
 //! (Debian/Ubuntu `/var/log/auth.log`, RHEL `/var/log/secure`, or
-//! `journalctl -u ssh` output saved to a file). Reports only: the suggested
-//! firewall command is printed for a person to review, never run.
+//! `journalctl -u ssh` output saved to a file). Reports by default; with
+//! `--enforce` the offenders are banned through fail2ban (see `enforce`).
+//! `--follow` watches the log live and reacts within a poll interval.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+
+use crate::{enforce, follow};
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Offender {
@@ -19,7 +23,7 @@ pub struct Offender {
 }
 
 /// `(ip, user)` from one sshd failure line, if it is one.
-fn parse_line(line: &str) -> Option<(IpAddr, String)> {
+pub fn parse_line(line: &str) -> Option<(IpAddr, String)> {
     if !line.contains("sshd") {
         return None;
     }
@@ -61,7 +65,41 @@ pub fn offenders(log: &str, threshold: usize) -> Vec<Offender> {
     out
 }
 
-pub fn run(log: &Path, threshold: usize, json: bool) -> Result<u8> {
+/// Live mode: ban (or report) an IP the moment it reaches `threshold`
+/// failures within `window`.
+pub fn follow(
+    log: &Path,
+    threshold: usize,
+    window: Duration,
+    json: bool,
+    jail: &str,
+    opts: &enforce::Opts,
+) -> Result<u8> {
+    if opts.enforce {
+        enforce::preflight(opts)?;
+    }
+    let mut w = follow::Window::new(window);
+    let secs = window.as_secs();
+    follow::run(log, |line, now| {
+        let Some((ip, _user)) = parse_line(line) else {
+            return Ok(());
+        };
+        let n = w.hit(ip, "ssh", now);
+        if n >= threshold && w.first_action(ip, now) {
+            let reason = format!("{n} failed SSH logins in {secs}s");
+            follow::alert(ip, &reason, json, jail, opts)?;
+        }
+        Ok(())
+    })
+}
+
+pub fn run(
+    log: &Path,
+    threshold: usize,
+    json: bool,
+    jail: &str,
+    opts: &enforce::Opts,
+) -> Result<u8> {
     let bytes = fs::read(log).with_context(|| format!("reading {}", log.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     let found = offenders(&text, threshold.max(1));
@@ -81,13 +119,25 @@ pub fn run(log: &Path, threshold: usize, json: bool) -> Result<u8> {
                 o.users.join(", ")
             );
         }
-        println!("\nTo block after review (not run by redguard), e.g.:");
-        for o in found.iter().take(5) {
-            println!("  sudo ufw deny from {} to any port 22", o.ip);
+        if !opts.enforce {
+            println!(
+                "\nTo ban through fail2ban: rerun with --enforce (try --dry-run first), or e.g.:"
+            );
+            for o in found.iter().take(5) {
+                println!("  sudo fail2ban-client set {jail} banip {}", o.ip);
+            }
+            println!("Longer term: key-only logins (PasswordAuthentication no).");
         }
-        println!("Longer term: key-only logins (PasswordAuthentication no) and fail2ban.");
     }
-    Ok(u8::from(!found.is_empty()))
+    let mut code = u8::from(!found.is_empty());
+    if opts.enforce && !found.is_empty() {
+        let list: Vec<(String, String)> = found
+            .iter()
+            .map(|o| (o.ip.clone(), format!("{} failed SSH logins", o.failures)))
+            .collect();
+        code = code.max(enforce::ban_ips(&list, jail, opts, &mut enforce::System)?);
+    }
+    Ok(code)
 }
 
 #[cfg(test)]

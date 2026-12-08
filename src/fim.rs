@@ -1,6 +1,8 @@
 //! File integrity monitoring: `init` records SHA-256, size and (on Unix)
 //! mode of every file under the given paths; `check` reports what was
-//! added, removed or modified since. Read-only; exit 1 when anything changed.
+//! added, removed or modified since. Exit 1 when anything changed. With
+//! `--enforce`, processes running an added or modified file are stopped
+//! (see `enforce`); files themselves are never touched.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,6 +13,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
+
+use crate::enforce;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Entry {
@@ -132,7 +136,12 @@ pub fn init(baseline: &Path, paths: &[PathBuf]) -> Result<u8> {
     Ok(0)
 }
 
-pub fn check(baseline: &Path, json: bool) -> Result<u8> {
+pub fn check(
+    baseline: &Path,
+    json: bool,
+    signal: enforce::Signal,
+    opts: &enforce::Opts,
+) -> Result<u8> {
     let text = fs::read(baseline).with_context(|| {
         format!(
             "reading {} (create it with `redguard fim init`)",
@@ -161,7 +170,18 @@ pub fn check(baseline: &Path, json: bool) -> Result<u8> {
     for u in &c.unreadable {
         eprintln!("unreadable: {u}");
     }
-    Ok(u8::from(!c.is_empty()))
+    let mut code = u8::from(!c.is_empty());
+    if opts.enforce && !c.is_empty() {
+        let changed: Vec<String> = c.added.iter().chain(&c.modified).cloned().collect();
+        code = code.max(enforce::signal_processes(
+            Path::new("/proc"),
+            &changed,
+            signal,
+            opts,
+            &mut enforce::System,
+        )?);
+    }
+    Ok(code)
 }
 
 #[cfg(test)]
@@ -198,8 +218,15 @@ mod tests {
         fs::write(watched.join("passwd"), "root:x:0:0").unwrap();
         let base = dir.path().join("base.json");
         assert_eq!(init(&base, std::slice::from_ref(&watched)).unwrap(), 0);
-        assert_eq!(check(&base, true).unwrap(), 0);
+        let o = enforce::Opts {
+            enforce: false,
+            dry_run: false,
+            allow: vec![],
+            audit_log: dir.path().join("audit.jsonl"),
+        };
+        let sig = enforce::Signal::Stop;
+        assert_eq!(check(&base, true, sig, &o).unwrap(), 0);
         fs::write(watched.join("passwd"), "root:x:0:0\nevil:x:0:0").unwrap();
-        assert_eq!(check(&base, true).unwrap(), 1);
+        assert_eq!(check(&base, true, sig, &o).unwrap(), 1);
     }
 }
