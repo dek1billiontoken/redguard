@@ -53,3 +53,25 @@ jobs:
           rc=0
           cargo run -q --locked -- doctor || rc=$?
           [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ] || [ "$rc" -eq 3 ]
+      # The installer: lint it, install into a temporary root, check the
+      # settings and units, upgrade, uninstall.
+      - if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          shellcheck -s sh install.sh
+          cargo build -q --locked
+          r=$RUNNER_TEMP/root
+          mkdir -p "$r/var/log/nginx"
+          touch "$r/var/log/nginx/access.log" "$r/var/log/auth.log"
+          SSH_CONNECTION="203.0.113.5 50000 10.0.0.1 22" sh install.sh --root "$r" --binary target/debug/redguard --enforce --allow 198.51.100.0/24
+          grep -qx 'ENFORCE=--enforce' "$r/etc/redguard/redguard.env"
+          grep -qx 'ALLOW=--allow 203.0.113.5 --allow 198.51.100.0/24' "$r/etc/redguard/redguard.env"
+          for u in web ssh dashboard; do test -f "$r/etc/systemd/system/redguard-$u.service"; done
+          sudo install -m 755 target/debug/redguard /usr/local/bin/redguard
+          systemd-analyze verify "$r"/etc/systemd/system/redguard-*.service
+          sh install.sh --root "$r" --binary target/debug/redguard --report-only --allow 192.0.2.1
+          grep -qx 'ENFORCE=' "$r/etc/redguard/redguard.env"
+          grep -qx 'ALLOW=--allow 203.0.113.5 --allow 198.51.100.0/24 --allow 192.0.2.1' "$r/etc/redguard/redguard.env"
+          sh install.sh --root "$r" --uninstall
+          test ! -e "$r/usr/local/bin/redguard"
+          test ! -e "$r/etc/systemd/system/redguard-web.service"

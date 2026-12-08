@@ -29,6 +29,23 @@ reddog finds what is already wrong. redguard stops new problems from getting in,
 
 ## Install
 
+On a server (Linux, x86_64 or aarch64): the installer puts the binary in `/usr/local/bin`, adds the `redguard` fail2ban jail, and starts three services: `redguard-web` (watches the access log live), `redguard-ssh` (watches the auth log live) and `redguard-dashboard` (the dashboard on `127.0.0.1:8765`).
+
+```bash
+curl -fsSLO https://github.com/dek1billiontoken/redguard/releases/latest/download/install.sh
+less install.sh                 # read it before running it as root
+sudo sh install.sh              # report only: alerts in journalctl -u redguard-web -u redguard-ssh
+sudo sh install.sh --enforce    # ban attackers through fail2ban
+```
+
+- It downloads the static binary for your CPU from the latest release and checks it against the release's `SHA256SUMS`; nothing is installed on a mismatch. `--from-source` builds with cargo instead, `--version vX.Y.Z` picks a release.
+- The address you are connected from over SSH goes on the never-ban list, with every `--allow IP/CIDR` you give. Systemd services don't see your SSH session, so this is what keeps you from banning yourself.
+- Settings are in `/etc/redguard/redguard.env` (enforce or report, the allowlist, log paths). Run the installer again to upgrade: it keeps your settings and only changes what you pass (`--enforce`, `--report-only`, more `--allow`).
+- A file it didn't write (say a `redguard.local` jail you made from this README) is left alone. `--dry-run` shows what would change; `--uninstall` removes what it installed, keeping the audit log and the dashboard token.
+- `--with-fail2ban` installs fail2ban with apt-get or dnf if it is missing. A service is only set up for a log that exists: with no web server, there's no `redguard-web`; with journald only (no `/var/log/auth.log`), fail2ban's own `sshd` jail covers SSH.
+
+On a developer machine, or anywhere else Rust runs:
+
 ```bash
 cargo install --git https://github.com/dek1billiontoken/redguard --locked
 ```
@@ -277,7 +294,7 @@ Restart=always
 WantedBy=multi-user.target
 ```
 
-Make one for `ssh-watch --follow --enforce` too, then `sudo systemctl enable --now redguard-web`.
+Make one for `ssh-watch --follow --enforce` too, then `sudo systemctl enable --now redguard-web`. The [installer](#install) writes these services for you, with your SSH address allowlisted.
 
 ### Layers
 
@@ -351,7 +368,7 @@ WantedBy=multi-user.target
 **How it is locked down.** The dashboard can ban IPs, so it is a way into the server and is treated as one:
 
 - Loopback only unless `--allow-remote`. It speaks plain HTTP: anywhere else, use the tunnel or HTTPS.
-- Login with a random 256-bit token kept in a mode-600 file. After 10 wrong tokens in a minute, logins are refused for that minute. Sessions are 12-hour `HttpOnly`, `SameSite=Strict` cookies, kept in memory: a restart logs everyone out.
+- Login with a random 256-bit token kept in a mode-600 file, sent only in the login form's POST (never in a URL). After 10 wrong tokens in a minute from one address, that address is refused for the rest of the minute; others can still log in. Sessions are 12-hour `HttpOnly`, `SameSite=Strict` cookies, kept in memory: a restart logs everyone out.
 - Every change needs the session's CSRF token and a same-site `Origin`. Requests for any Host other than `127.0.0.1`, `localhost`, `::1` or a `--host` name are refused, which stops DNS rebinding.
 - Strict Content-Security-Policy: no inline script, nothing from other sites. Attacker-written text (request lines, SSH user names) is only ever set as text, never as HTML.
 - Ban and unban go through the same code as `redguard ban`: fail2ban only, the allowlist (plus the address you use the dashboard from, and behind a local proxy the client it names), and the audit log with the undo command. Bans are refused for jails not given with `--jail`. `--read-only` turns them off.

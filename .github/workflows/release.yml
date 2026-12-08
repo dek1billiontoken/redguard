@@ -1,0 +1,76 @@
+name: release
+# On a v* tag: static Linux binaries (x86_64, aarch64), install.sh and
+# SHA256SUMS on a GitHub release. install.sh downloads from the latest one.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "redguard $TAG" --generate-notes
+
+  build:
+    needs: draft
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            asset: redguard-x86_64-linux
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: redguard-aarch64-linux
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Check that it is static and runs
+        run: |
+          cp target/${{ matrix.target }}/release/redguard ${{ matrix.asset }}
+          strip ${{ matrix.asset }}
+          file ${{ matrix.asset }} | tee /dev/stderr | grep -q 'static'
+          ./${{ matrix.asset }} --version
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" ${{ matrix.asset }} --repo "$GITHUB_REPOSITORY"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checksums, installer, publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'redguard-*' --dir dist
+          cp install.sh dist/
+          cd dist
+          sha256sum redguard-* install.sh > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" install.sh SHA256SUMS --repo "$GITHUB_REPOSITORY"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
