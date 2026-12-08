@@ -1,7 +1,8 @@
 //! redguard: keep vulnerabilities out while developing, notice attacks while
-//! running. Every runtime check only reports; nothing here changes a system
-//! on its own.
+//! running. Runtime checks report by default; `--enforce` (opt-in) bans
+//! through fail2ban or stops processes, with the safeguards in `enforce`.
 
+mod enforce;
 mod fim;
 mod hook;
 mod pkg;
@@ -44,7 +45,8 @@ enum Cmd {
         #[command(subcommand)]
         action: FimAction,
     },
-    /// Report IPs with repeated failed SSH logins in an auth log.
+    /// Report IPs with repeated failed SSH logins in an auth log
+    /// (--enforce: ban them through fail2ban).
     SshWatch {
         #[arg(long, default_value = "/var/log/auth.log")]
         log: PathBuf,
@@ -53,6 +55,11 @@ enum Cmd {
         threshold: usize,
         #[arg(long)]
         json: bool,
+        /// fail2ban jail that --enforce bans into (its bantime sets expiry).
+        #[arg(long, default_value = "sshd")]
+        jail: String,
+        #[command(flatten)]
+        enforce: enforce::Opts,
     },
 }
 
@@ -84,12 +91,18 @@ enum FimAction {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
-    /// Compare the paths in the baseline with what is on disk now.
+    /// Compare the paths in the baseline with what is on disk now
+    /// (--enforce: stop processes running an added or modified file).
     Check {
         #[arg(long, default_value = "redguard-fim.json")]
         baseline: PathBuf,
         #[arg(long)]
         json: bool,
+        /// With --enforce: stop (freeze, reversible) or kill.
+        #[arg(long, value_enum, default_value = "stop")]
+        signal: enforce::Signal,
+        #[command(flatten)]
+        enforce: enforce::Opts,
     },
 }
 
@@ -112,13 +125,21 @@ fn main() -> ExitCode {
             action: FimAction::Init { baseline, paths },
         } => fim::init(&baseline, &paths),
         Cmd::Fim {
-            action: FimAction::Check { baseline, json },
-        } => fim::check(&baseline, json),
+            action:
+                FimAction::Check {
+                    baseline,
+                    json,
+                    signal,
+                    enforce,
+                },
+        } => fim::check(&baseline, json, signal, &enforce),
         Cmd::SshWatch {
             log,
             threshold,
             json,
-        } => sshwatch::run(&log, threshold, json),
+            jail,
+            enforce,
+        } => sshwatch::run(&log, threshold, json, &jail, &enforce),
     };
     match r {
         Ok(code) => ExitCode::from(code),

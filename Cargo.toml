@@ -2,7 +2,7 @@
 name = "redguard"
 version = "0.1.0"
 edition = "2024"
-description = "Keep vulnerabilities out (pre-commit guard, package checks) and notice attacks (file integrity, SSH brute force). Alerts, never blocks production."
+description = "Keep vulnerabilities out (pre-commit guard, package checks) and notice attacks (file integrity, SSH brute force). Reports by default; --enforce bans via fail2ban and stops processes."
 license = "MIT"
 
 [dependencies]
