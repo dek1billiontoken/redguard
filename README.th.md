@@ -29,6 +29,22 @@ reddog หาสิ่งที่ผิดอยู่แล้ว ส่วน
 
 ## ติดตั้ง
 
+บนเซิร์ฟเวอร์ (Linux, x86_64 หรือ aarch64) ตัวติดตั้งจะวางไฟล์ไว้ที่ `/usr/local/bin` เพิ่ม jail `redguard` ให้ fail2ban และเปิด service สามตัว: `redguard-web` (เฝ้า access log สด ๆ) `redguard-ssh` (เฝ้า auth log สด ๆ) และ `redguard-dashboard` (หน้าเว็บที่ `127.0.0.1:8765`)
+
+```bash
+curl -fsSLO https://github.com/dek1billiontoken/redguard/releases/latest/download/install.sh
+less install.sh                 # อ่านก่อนรันด้วย root
+sudo sh install.sh              # รายงานอย่างเดียว ดู alert ได้ที่ journalctl -u redguard-web -u redguard-ssh
+sudo sh install.sh --enforce    # แบนผู้โจมตีผ่าน fail2ban
+```
+
+- โหลด binary ของ release ล่าสุดตาม CPU แล้วเทียบกับ `SHA256SUMS` ของ release ถ้าไม่ตรงจะไม่ติดตั้ง (`--from-source` คอมไพล์ด้วย cargo แทน, `--version vX.Y.Z` เลือก release)
+- IP ที่คุณ SSH เข้ามาตอนติดตั้งจะอยู่ในรายชื่อห้ามแบนเสมอ พร้อมทุก `--allow IP/CIDR` ที่ใส่ (service ของ systemd มองไม่เห็น SSH session ของคุณ จึงต้องบันทึกไว้ตรงนี้ กันแบนตัวเอง)
+- ค่าตั้งอยู่ที่ `/etc/redguard/redguard.env` รันตัวติดตั้งซ้ำเพื่ออัปเกรด ค่าเดิมยังอยู่ เปลี่ยนเฉพาะที่สั่ง (`--enforce`, `--report-only`, `--allow` เพิ่ม)
+- ไฟล์ที่ตัวติดตั้งไม่ได้เขียนเองจะไม่ถูกแตะ `--dry-run` ดูว่าจะเปลี่ยนอะไร `--uninstall` ถอนออก (เก็บ audit log และ token ของ dashboard ไว้) `--with-fail2ban` ติดตั้ง fail2ban ให้ถ้ายังไม่มี
+
+บนเครื่องนักพัฒนา หรือที่อื่นที่มี Rust:
+
 ```bash
 cargo install --git https://github.com/dek1billiontoken/redguard --locked
 ```
