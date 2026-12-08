@@ -234,6 +234,16 @@ enum HookAction {
         /// Lowest severity that blocks: critical, high, medium, low.
         #[arg(long, default_value = "high")]
         fail_on: String,
+        /// reddog report whose findings do not block (default:
+        /// .redguard/reddog-baseline.json when it exists).
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+    },
+    /// Record the repository's current findings so only new ones block.
+    Baseline {
+        /// Where to write the report (default: .redguard/reddog-baseline.json).
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -268,8 +278,16 @@ fn main() -> ExitCode {
             action: HookAction::Install { force },
         } => hook::install(force),
         Cmd::Hook {
-            action: HookAction::Run { strict, fail_on },
-        } => hook::run(strict, &fail_on),
+            action:
+                HookAction::Run {
+                    strict,
+                    fail_on,
+                    baseline,
+                },
+        } => hook::run(strict, &fail_on, baseline.as_deref()),
+        Cmd::Hook {
+            action: HookAction::Baseline { output },
+        } => hook::baseline(output.as_deref()),
         Cmd::CheckPkg {
             ecosystem,
             name,
