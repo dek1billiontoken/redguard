@@ -5,14 +5,18 @@
 //!   injection (incl. Log4Shell), probes for secrets (`/.env`, `/.git/`, …)
 //!   and known scanner user agents;
 //! - login attempts: POSTs to a login path (brute force, credential stuffing);
-//! - error responses: 400/404 bursts from content discovery.
+//! - error responses: 400/404 bursts from content discovery;
+//! - web shells: a script in an upload directory (or a known shell name)
+//!   that answers 2xx means one is live, and bans on the first request;
+//! - bursts: non-asset requests per IP in 10 s, the machine-speed pacing of
+//!   automated and AI-driven attack tools, which change user agents first.
 //!
 //! Reports by default; `--enforce` bans through fail2ban, `--follow` reacts
 //! live. Matching is on the URL-decoded, lower-cased request line, so it
 //! catches common payloads, not every obfuscation: put a WAF in front for
 //! that (see the README).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
@@ -30,6 +34,48 @@ pub struct Req {
     pub target: String,
     pub status: u16,
     pub ua: String,
+    /// Seconds from the log's `[08/Dec/2026:01:00:00 +0000]`, if present.
+    pub ts: Option<i64>,
+}
+
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `[dd/Mon/yyyy:HH:MM:SS +zzzz]` as Unix seconds.
+fn parse_ts(line: &str) -> Option<i64> {
+    let s = &line[line.find('[')? + 1..];
+    let s = &s[..s.find(']')?];
+    let (dt, tz) = s.split_once(' ').unwrap_or((s, "+0000"));
+    let mut it = dt.split(['/', ':']);
+    let d: i64 = it.next()?.parse().ok()?;
+    let mon = it.next()?.to_ascii_lowercase();
+    let m = MONTHS.iter().position(|x| *x == mon)? as i64 + 1;
+    let y: i64 = it.next()?.parse().ok()?;
+    let (h, mi, se): (i64, i64, i64) = (
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+    );
+    let mut t = days_from_civil(y, m, d) * 86_400 + h * 3600 + mi * 60 + se;
+    if tz.len() == 5 {
+        let sign = if tz.starts_with('-') { -1 } else { 1 };
+        let hh: i64 = tz[1..3].parse().ok()?;
+        let mm: i64 = tz[3..5].parse().ok()?;
+        t -= sign * (hh * 3600 + mm * 60);
+    }
+    Some(t)
 }
 
 /// One access-log line in common/combined format.
@@ -66,6 +112,7 @@ pub fn parse_line(line: &str) -> Option<Req> {
         target,
         status,
         ua,
+        ts: parse_ts(line),
     })
 }
 
@@ -239,10 +286,114 @@ pub const DEFAULT_LOGIN_PATHS: &[&str] = &[
     "/account/login",
 ];
 
+/// Directories where users upload files. A script answering from one is a
+/// web shell. Kept to places that hold uploads only, so a plugin's own PHP
+/// isn't mistaken for one; add yours with `--upload-dir`.
+pub const DEFAULT_UPLOAD_DIRS: &[&str] =
+    &["/uploads/", "/userfiles/", "/sites/default/files/", "/tmp/"];
+
+/// Extensions a web server may execute.
+pub const SCRIPT_EXTS: &[&str] = &[
+    "php", "phtml", "php3", "php4", "php5", "php7", "php8", "phar", "jsp", "jspx", "asp", "aspx",
+    "ashx", "asmx", "cgi", "pl",
+];
+
+/// File names of well-known web shells, wherever they are.
+const SHELL_NAMES: &[&str] = &[
+    "c99.php",
+    "c100.php",
+    "r57.php",
+    "wso.php",
+    "wso2.php",
+    "b374k.php",
+    "alfa.php",
+    "alfashell.php",
+    "indoxploit.php",
+    "webshell.php",
+    "shell.php",
+    "cmd.php",
+    "cmd.jsp",
+    "cmd.aspx",
+];
+
+const ASSET_EXTS: &[&str] = &[
+    "css", "js", "mjs", "map", "png", "jpg", "jpeg", "gif", "svg", "webp", "avif", "ico", "woff",
+    "woff2", "ttf", "eot", "otf", "mp4", "webm", "mp3", "txt", "xml",
+];
+
+/// Seconds over which `burst` counts requests.
+pub const BURST_SECS: u64 = 10;
+
+fn ext(segment: &str) -> &str {
+    segment.rsplit_once('.').map_or("", |(_, e)| e)
+}
+
+/// The decoded, lower-cased path without query.
+fn norm_path(target: &str) -> String {
+    normalize(target)
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn is_asset(path: &str) -> bool {
+    let last = path.rsplit('/').next().unwrap_or("");
+    ASSET_EXTS.contains(&ext(last))
+}
+
+/// A path that runs a script from an upload directory (including PATH_INFO
+/// like `/uploads/x.php/y`), or names a known web shell.
+pub fn is_shell_path(path: &str, upload_dirs: &[String]) -> bool {
+    let segs: Vec<&str> = path.split('/').collect();
+    if segs.iter().any(|s| SHELL_NAMES.contains(s)) {
+        return true;
+    }
+    upload_dirs.iter().any(|d| {
+        path.find(d.as_str()).is_some_and(|i| {
+            path[i + d.len()..]
+                .split('/')
+                .any(|s| SCRIPT_EXTS.contains(&ext(s)))
+        })
+    })
+}
+
+/// What web-watch looks for beyond the built-in patterns.
+pub struct Rules {
+    pub login_paths: Vec<String>,
+    pub upload_dirs: Vec<String>,
+}
+
+/// `/x` and `x/` both become `/x/`, lower-cased.
+pub fn dir_pattern(d: &str) -> String {
+    format!("/{}/", d.trim_matches('/').to_lowercase())
+}
+
+impl Rules {
+    /// Empty lists mean the defaults.
+    pub fn new(login_paths: Vec<String>, upload_dirs: Vec<String>) -> Rules {
+        let login_paths = if login_paths.is_empty() {
+            DEFAULT_LOGIN_PATHS.iter().map(|s| s.to_string()).collect()
+        } else {
+            login_paths
+        };
+        let upload_dirs = if upload_dirs.is_empty() {
+            DEFAULT_UPLOAD_DIRS.iter().map(|s| s.to_string()).collect()
+        } else {
+            upload_dirs.iter().map(|d| dir_pattern(d)).collect()
+        };
+        Rules {
+            login_paths,
+            upload_dirs,
+        }
+    }
+}
+
 /// What one request looks like. Several kinds can match one request; the
 /// first attack kind is reported.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Kind {
+    Webshell,
     Sqli,
     Xss,
     Traversal,
@@ -256,6 +407,7 @@ pub enum Kind {
 impl Kind {
     fn name(self) -> &'static str {
         match self {
+            Kind::Webshell => "webshell",
             Kind::Sqli => "sqli",
             Kind::Xss => "xss",
             Kind::Traversal => "traversal",
@@ -270,6 +422,7 @@ impl Kind {
     /// The counter a kind adds to.
     fn bucket(self) -> &'static str {
         match self {
+            Kind::Webshell => "webshell",
             Kind::Login => "login",
             Kind::Error => "error",
             _ => "attack",
@@ -281,11 +434,16 @@ fn any(hay: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| hay.contains(n))
 }
 
-pub fn classify(r: &Req, login_paths: &[String]) -> Vec<Kind> {
+pub fn classify(r: &Req, rules: &Rules) -> Vec<Kind> {
     let mut kinds = Vec::new();
     let t = normalize(&r.target);
     let path = t.split(['?', '#']).next().unwrap_or("");
     let ua = r.ua.to_lowercase();
+    // A shell that answers is live; one that doesn't is someone looking.
+    let shell = is_shell_path(path, &rules.upload_dirs);
+    if shell && (200..300).contains(&r.status) {
+        kinds.push(Kind::Webshell);
+    }
     if any(&t, SQLI) {
         kinds.push(Kind::Sqli);
     }
@@ -298,9 +456,10 @@ pub fn classify(r: &Req, login_paths: &[String]) -> Vec<Kind> {
     if any(&t, INJECTION) || any(&ua, &["${jndi:", "() {"]) {
         kinds.push(Kind::Injection);
     }
-    if PROBE
-        .iter()
-        .any(|p| path.starts_with(p) || path.ends_with(p.trim_end_matches('/')))
+    if (shell && !(200..300).contains(&r.status))
+        || PROBE
+            .iter()
+            .any(|p| path.starts_with(p) || path.ends_with(p.trim_end_matches('/')))
     {
         kinds.push(Kind::Probe);
     }
@@ -308,7 +467,8 @@ pub fn classify(r: &Req, login_paths: &[String]) -> Vec<Kind> {
         kinds.push(Kind::Scanner);
     }
     if r.method.eq_ignore_ascii_case("POST")
-        && login_paths
+        && rules
+            .login_paths
             .iter()
             .any(|l| path.trim_end_matches('/') == l.trim_end_matches('/'))
     {
@@ -325,13 +485,17 @@ pub struct Thresholds {
     pub attack: usize,
     pub login: usize,
     pub error: usize,
+    /// Non-asset requests in `BURST_SECS`.
+    pub burst: usize,
 }
 
 impl Thresholds {
     fn of(&self, bucket: &str) -> usize {
         match bucket {
+            "webshell" => 1,
             "login" => self.login,
             "error" => self.error,
+            "burst" => self.burst,
             _ => self.attack,
         }
         .max(1)
@@ -395,6 +559,12 @@ pub struct Offender {
     pub attack: usize,
     pub login: usize,
     pub error: usize,
+    /// Requests to a live script in an upload dir (or a known shell name).
+    pub webshell: usize,
+    /// Most non-asset requests in any `BURST_SECS` window.
+    pub burst: usize,
+    /// Paths of live web shells this IP used: investigate the files.
+    pub shells: Vec<String>,
     /// Count per kind, e.g. {"sqli": 4, "probe": 2}.
     pub kinds: BTreeMap<&'static str, usize>,
     /// Up to 3 attack requests, secrets masked.
@@ -402,24 +572,35 @@ pub struct Offender {
 }
 
 impl Offender {
-    fn reason(&self) -> String {
-        let kinds: Vec<String> = self.kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
+    fn reason(&self, t: Thresholds) -> String {
+        let mut kinds: Vec<String> = self.kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        if self.burst >= t.of("burst") {
+            kinds.push(format!("burst {}/{BURST_SECS}s", self.burst));
+        }
         kinds.join(", ")
     }
 }
 
 /// IPs over any threshold in a whole log, worst first.
-pub fn offenders(log: &str, t: Thresholds, login_paths: &[String]) -> Vec<Offender> {
+pub fn offenders(log: &str, t: Thresholds, rules: &Rules) -> Vec<Offender> {
     let mut by_ip: BTreeMap<IpAddr, Offender> = BTreeMap::new();
+    let mut recent: HashMap<IpAddr, VecDeque<i64>> = HashMap::new();
     for line in log.lines() {
         let Some(r) = parse_line(line) else { continue };
         let o = by_ip.entry(r.ip).or_default();
         o.requests += 1;
-        let kinds = classify(&r, login_paths);
+        let kinds = classify(&r, rules);
         let mut is_attack = false;
         for k in &kinds {
             *o.kinds.entry(k.name()).or_default() += 1;
             match k.bucket() {
+                "webshell" => {
+                    o.webshell += 1;
+                    let p = sample(&norm_path(&r.target));
+                    if o.shells.len() < 5 && !o.shells.contains(&p) {
+                        o.shells.push(p);
+                    }
+                }
                 "login" => o.login += 1,
                 "error" => o.error += 1,
                 _ => is_attack = true,
@@ -432,11 +613,25 @@ pub fn offenders(log: &str, t: Thresholds, login_paths: &[String]) -> Vec<Offend
                 o.samples.push(smp);
             }
         }
+        if let Some(ts) = r.ts
+            && !is_asset(&norm_path(&r.target))
+        {
+            let q = recent.entry(r.ip).or_default();
+            q.push_back(ts);
+            while q.front().is_some_and(|f| ts - f >= BURST_SECS as i64) {
+                q.pop_front();
+            }
+            o.burst = o.burst.max(q.len());
+        }
     }
     let mut out: Vec<Offender> = by_ip
         .into_iter()
         .filter(|(_, o)| {
-            o.attack >= t.of("attack") || o.login >= t.of("login") || o.error >= t.of("error")
+            o.webshell >= t.of("webshell")
+                || o.attack >= t.of("attack")
+                || o.login >= t.of("login")
+                || o.error >= t.of("error")
+                || o.burst >= t.of("burst")
         })
         .map(|(ip, mut o)| {
             o.ip = ip.to_string();
@@ -444,34 +639,43 @@ pub fn offenders(log: &str, t: Thresholds, login_paths: &[String]) -> Vec<Offend
         })
         .collect();
     out.sort_by(|a, b| {
-        (b.attack, b.login, b.error)
-            .cmp(&(a.attack, a.login, a.error))
+        (b.webshell, b.attack, b.login, b.error, b.burst)
+            .cmp(&(a.webshell, a.attack, a.login, a.error, a.burst))
             .then(a.ip.cmp(&b.ip))
     });
     out
 }
 
+const SHELL_ADVICE: &str = "a script in an upload directory answered: a web shell may be live. \
+Check the files with `redguard webshell-scan <web root>` and look for how they got there.";
+
 pub fn run(
     log: &Path,
     t: Thresholds,
-    login_paths: &[String],
+    rules: &Rules,
     json: bool,
     jail: &str,
     opts: &enforce::Opts,
 ) -> Result<u8> {
     let bytes = fs::read(log).with_context(|| format!("reading {}", log.display()))?;
     let text = String::from_utf8_lossy(&bytes);
-    let found = offenders(&text, t, login_paths);
+    let found = offenders(&text, t, rules);
     if json {
         println!("{}", serde_json::to_string_pretty(&found)?);
     } else if found.is_empty() {
         println!("no attacking IP found in {}", log.display());
     } else {
         for o in &found {
-            println!("{:<40} {:>6} requests  {}", o.ip, o.requests, o.reason());
+            println!("{:<40} {:>6} requests  {}", o.ip, o.requests, o.reason(t));
+            for s in &o.shells {
+                println!("    CRITICAL {s}");
+            }
             for s in &o.samples {
                 println!("    {s}");
             }
+        }
+        if found.iter().any(|o| !o.shells.is_empty()) {
+            println!("\nCRITICAL: {SHELL_ADVICE}");
         }
         if !opts.enforce {
             println!(
@@ -486,7 +690,7 @@ pub fn run(
     if opts.enforce && !found.is_empty() {
         let list: Vec<(String, String)> = found
             .iter()
-            .map(|o| (o.ip.clone(), format!("web: {}", o.reason())))
+            .map(|o| (o.ip.clone(), format!("web: {}", o.reason(t))))
             .collect();
         code = code.max(enforce::ban_ips(&list, jail, opts, &mut enforce::System)?);
     }
@@ -498,7 +702,7 @@ pub fn run(
 pub fn follow(
     log: &Path,
     t: Thresholds,
-    login_paths: &[String],
+    rules: &Rules,
     window: Duration,
     json: bool,
     jail: &str,
@@ -508,12 +712,13 @@ pub fn follow(
         enforce::preflight(opts)?;
     }
     let mut w = follow::Window::new(window);
+    let mut bursts = follow::Window::new(Duration::from_secs(BURST_SECS));
     let secs = window.as_secs();
     follow::run(log, |line, now| {
         let Some(r) = parse_line(line) else {
             return Ok(());
         };
-        let kinds = classify(&r, login_paths);
+        let kinds = classify(&r, rules);
         // One hit per bucket per request, named by its first kind.
         let mut done: Vec<&str> = Vec::new();
         for k in kinds {
@@ -524,13 +729,26 @@ pub fn follow(
             done.push(bucket);
             let n = w.hit(r.ip, bucket, now);
             if n >= t.of(bucket) && w.first_action(r.ip, now) {
-                let reason = format!(
-                    "web: {n} {bucket} requests in {secs}s (last: {} {})",
-                    k.name(),
-                    sample(&r.target)
-                );
+                let reason = if k == Kind::Webshell {
+                    let p = sample(&norm_path(&r.target));
+                    eprintln!("CRITICAL  {p}: {SHELL_ADVICE}");
+                    format!("web: CRITICAL live web shell {p} answered {}", r.status)
+                } else {
+                    format!(
+                        "web: {n} {bucket} requests in {secs}s (last: {} {})",
+                        k.name(),
+                        sample(&r.target)
+                    )
+                };
                 follow::alert(r.ip, &reason, json, jail, opts)?;
-                break;
+                return Ok(());
+            }
+        }
+        if !is_asset(&norm_path(&r.target)) {
+            let n = bursts.hit(r.ip, "burst", now);
+            if n >= t.of("burst") && w.first_action(r.ip, now) {
+                let reason = format!("web: burst of {n} requests in {BURST_SECS}s (machine speed)");
+                follow::alert(r.ip, &reason, json, jail, opts)?;
             }
         }
         Ok(())
@@ -545,13 +763,20 @@ mod tests {
         format!("{ip} - - [08/Dec/2026:01:00:00 +0000] \"{req}\" {status} 512 \"-\" \"{ua}\"")
     }
 
-    fn logins() -> Vec<String> {
-        DEFAULT_LOGIN_PATHS.iter().map(|s| s.to_string()).collect()
+    fn rules() -> Rules {
+        Rules::new(vec![], vec![])
     }
+
+    const T: Thresholds = Thresholds {
+        attack: 3,
+        login: 10,
+        error: 50,
+        burst: 50,
+    };
 
     fn kinds(req: &str, status: u16, ua: &str) -> Vec<Kind> {
         let l = line("203.0.113.9", req, status, ua);
-        classify(&parse_line(&l).unwrap(), &logins())
+        classify(&parse_line(&l).unwrap(), &rules())
     }
 
     #[test]
@@ -687,17 +912,109 @@ mod tests {
             log += "\n";
         }
         log += &line("192.0.2.8", "GET / HTTP/1.1", 200, "Mozilla");
-        let t = Thresholds {
-            attack: 3,
-            login: 10,
-            error: 50,
-        };
-        let o = offenders(&log, t, &logins());
+        let o = offenders(&log, T, &rules());
         let ips: Vec<&str> = o.iter().map(|o| o.ip.as_str()).collect();
         assert_eq!(ips, vec!["203.0.113.9", "198.51.100.4"]);
         assert_eq!(o[0].kinds["sqli"], 3);
         assert_eq!(o[1].login, 12);
-        let t = Thresholds { error: 5, ..t };
-        assert_eq!(offenders(&log, t, &logins()).len(), 3);
+        let t = Thresholds { error: 5, ..T };
+        assert_eq!(offenders(&log, t, &rules()).len(), 3);
+    }
+
+    #[test]
+    fn timestamps() {
+        let l = line("192.0.2.1", "GET / HTTP/1.1", 200, "x");
+        assert_eq!(parse_line(&l).unwrap().ts, Some(1_796_691_600));
+        assert_eq!(
+            parse_ts("[08/Dec/2026:08:00:00 +0700]"),
+            Some(1_796_691_600),
+            "offset applied"
+        );
+        assert_eq!(parse_ts("[01/Jan/1970:00:00:00 +0000]"), Some(0));
+        assert_eq!(
+            parse_ts("[29/Feb/2028:00:00:00 +0000]").map(|t| t % 86_400),
+            Some(0)
+        );
+        assert_eq!(parse_ts("no time"), None);
+    }
+
+    #[test]
+    fn web_shells() {
+        assert_eq!(
+            kinds("POST /wp-content/uploads/2026/12/x.php HTTP/1.1", 200, "x"),
+            vec![Kind::Webshell],
+            "live shell"
+        );
+        assert_eq!(
+            kinds("GET /uploads/avatar.jpg.php?cmd=id HTTP/1.1", 200, "x"),
+            vec![Kind::Webshell],
+            "double extension"
+        );
+        assert_eq!(
+            kinds("GET /uploads/a.php/x HTTP/1.1", 200, "x"),
+            vec![Kind::Webshell],
+            "PATH_INFO"
+        );
+        assert_eq!(
+            kinds("GET /old/c99.php HTTP/1.1", 200, "x"),
+            vec![Kind::Webshell],
+            "known name anywhere"
+        );
+        assert_eq!(
+            kinds("GET /uploads/shell.php HTTP/1.1", 404, "x"),
+            vec![Kind::Probe, Kind::Error],
+            "not there: a probe"
+        );
+        for ok in [
+            "GET /wp-content/uploads/2026/12/photo.jpg HTTP/1.1",
+            "GET /wp-content/plugins/x/assets/ajax.php HTTP/1.1",
+            "GET /upload.php HTTP/1.1",
+            "GET /index.php?page=uploads/x HTTP/1.1",
+        ] {
+            assert_eq!(kinds(ok, 200, "Mozilla"), vec![], "{ok}");
+        }
+        let custom = Rules::new(vec![], vec!["media".into()]);
+        let l = line("192.0.2.1", "GET /media/x.php HTTP/1.1", 200, "x");
+        assert_eq!(
+            classify(&parse_line(&l).unwrap(), &custom),
+            vec![Kind::Webshell]
+        );
+    }
+
+    #[test]
+    fn webshell_bans_on_first_request() {
+        let log = line("203.0.113.5", "POST /uploads/x.php HTTP/1.1", 200, "x");
+        let o = offenders(&log, T, &rules());
+        assert_eq!(o.len(), 1);
+        assert_eq!(o[0].webshell, 1);
+        assert_eq!(o[0].shells, vec!["/uploads/x.php"]);
+    }
+
+    #[test]
+    fn bursts_by_log_time_ignoring_assets() {
+        let at = |sec: u32, path: &str| {
+            format!(
+                "198.51.100.9 - - [08/Dec/2026:01:00:{sec:02} +0000] \"GET {path} HTTP/1.1\" 200 1 \"-\" \"Mozilla/5.0\"\n"
+            )
+        };
+        let mut log = String::new();
+        // 60 page requests within 5 seconds: machine speed.
+        for i in 0..60 {
+            log += &at(i / 12, &format!("/p/{i}"));
+        }
+        // A browser: 1 page and 80 assets in 2 seconds, then a page every 10 s.
+        let human = |sec: u32, path: &str| at(sec, path).replace("198.51.100.9", "192.0.2.20");
+        log += &human(0, "/");
+        for i in 0..80 {
+            log += &human(i / 40, &format!("/static/{i}.js"));
+        }
+        for i in 1..6 {
+            log += &human(i * 10, &format!("/page{i}"));
+        }
+        let o = offenders(&log, T, &rules());
+        assert_eq!(o.len(), 1, "{o:?}");
+        assert_eq!(o[0].ip, "198.51.100.9");
+        assert_eq!(o[0].burst, 60);
+        assert!(o[0].reason(T).contains("burst 60/10s"));
     }
 }
