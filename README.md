@@ -19,7 +19,8 @@ reddog finds what is already wrong. redguard stops new problems from getting in,
 | `redguard check-pkg <eco> <name>` | develop | before installing: known malware (OSV `MAL-*`), look-alike names of popular packages, known CVEs | exit 1 on malware or a look-alike |
 | `redguard fim init` / `fim check` | run | file integrity: SHA-256, size and mode of watched files, then what changed | with `--enforce`: freezes (or kills) processes running an added/modified file |
 | `redguard ssh-watch` | run | repeated failed SSH logins per IP from an auth log | with `--enforce`: bans the IPs through fail2ban |
-| `redguard web-watch` | run | attacks on a website from an nginx/Apache access log: SQL injection, XSS, path traversal, command injection, Log4Shell, probes for `.env`/`.git`, scanners, login brute force, 404 floods | with `--enforce`: bans the IPs through fail2ban |
+| `redguard web-watch` | run | attacks on a website from an nginx/Apache access log: live web shells, SQL injection, XSS, path traversal, command injection, Log4Shell, probes for `.env`/`.git`, scanners, login brute force, 404 floods, machine-speed bursts | with `--enforce`: bans the IPs through fail2ban |
+| `redguard webshell-scan <web root>` | run | web shells on disk: request input run as code or commands, obfuscated eval, reverse shells, scripts in upload directories, PHP hidden in images, `.htaccess` that makes files run as PHP | no, exit 1 when found |
 | `redguard ban` / `unban` / `bans` | run | ban or lift a ban by hand, list who is banned and why | yes, through fail2ban |
 
 ## Install
@@ -105,7 +106,34 @@ Safeguards:
 
 Needs root and, for bans, fail2ban with the jail enabled.
 
-`web-watch` reports an IP after `--threshold` attack requests (default 3), `--login-threshold` POSTs to a login path (default 10; set your own with `--login-path /my/login`) or `--error-threshold` 400/404 responses (default 50). Query values named like `token`, `key`, `pass`, `session` are masked in what it prints.
+`web-watch` reports an IP when any of these is reached:
+
+| Signal | Default | Flag |
+| --- | --- | --- |
+| a script in an upload directory, or a known shell name, answers 2xx: a **live web shell** | 1 request | `--upload-dir` (default `/uploads/`, `/userfiles/`, `/sites/default/files/`, `/tmp/`) |
+| attack requests (patterns, secret probes, scanner user agents) | 3 | `--threshold` |
+| POSTs to a login path | 10 | `--login-threshold`, `--login-path /my/login` |
+| 400/404 responses | 50 | `--error-threshold` |
+| non-asset requests within 10 s (**burst**) | 50 | `--burst-threshold` |
+
+Query values named like `token`, `key`, `pass`, `session` are masked in what it prints.
+
+Why bursts: AI-driven attack frameworks such as ARTEX run at machine speed and change their user agent first, so a list of scanner names catches only the careless ones. Bursts ignore static assets (`.js`, `.css`, images, fonts), so a browser loading a page doesn't count. A search engine crawler can be fast: put its published IP ranges in `--allow`, or raise `--burst-threshold`.
+
+### Web shells on disk
+
+The usual way into a web server is uploading a web shell through a file upload, then escalating from there. `web-watch` bans whoever *uses* one; `webshell-scan` finds the file:
+
+```bash
+sudo redguard webshell-scan /var/www
+# WEBSHELL  /var/www/wp-content/uploads/2026/12/avatar.gif
+#     PHP code inside an image file
+#     runs request input as a command: system($_
+# WEBSHELL  /var/www/wp-content/plugins/hello-cache.php
+#     obfuscated eval: eval(gzinflate(
+```
+
+It never changes files; it prints `chmod 000` commands to review. Spacing tricks (`eval  ( gzinflate (`) don't hide code. Tested on WordPress 6.4, phpMyAdmin 5.2, Roundcube 1.6, PHPMailer and phpseclib (2,216 PHP files): no false findings, and seven planted shells were all found. Run it from a timer next to `fim check`.
 
 ### Ban, unban, list
 
@@ -193,6 +221,7 @@ redguard reads logs, so it acts on an attacker *after* their first requests were
 - `ssh-watch` reads OpenSSH log lines (`Failed password`, `Failed publickey`, `Invalid user`). It sees only SSH on this host, not attacks on web logins or cloud accounts.
 - Without `--follow`, `ssh-watch --enforce` and `web-watch --enforce` count the whole log each run, so an IP still in today's log is banned again after its ban expires. `--follow` doesn't.
 - `web-watch` matches known payload patterns in the URL-decoded request line; it doesn't see POST bodies and misses heavier obfuscation. A WAF is the layer for that.
+- A web shell uploaded under a directory not in `--upload-dir`, with a name of its own, is seen by `web-watch` only through what it is asked to do. `webshell-scan` finds it by its code, unless that code is obfuscated in a way it doesn't know. `fim check --enforce` can't freeze a PHP shell, because it runs inside the PHP worker, not as a process of its own.
 - **Behind a CDN or reverse proxy**, the access log shows the proxy's IP unless the web server is told the real one (nginx `set_real_ip_from` and `real_ip_header`). Put the proxy's ranges in `--allow` so they are never banned, and know that a firewall ban on your server can't stop visitors who arrive through the CDN: ban those at the CDN.
 - `fim check --enforce` acts at the next check, not the instant a file changes: run it often. It can't tell which process *wrote* a file, only which runs it.
 

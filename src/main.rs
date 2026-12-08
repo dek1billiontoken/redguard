@@ -8,6 +8,7 @@ mod follow;
 mod hook;
 mod pkg;
 mod sshwatch;
+mod webshell;
 mod webwatch;
 
 use std::path::PathBuf;
@@ -85,6 +86,15 @@ enum Cmd {
         /// 400/404 responses to one IP before it is reported.
         #[arg(long, default_value_t = 50)]
         error_threshold: usize,
+        /// Non-asset requests from one IP within 10 s before it is reported
+        /// (machine-speed attack tools).
+        #[arg(long, default_value_t = 50)]
+        burst_threshold: usize,
+        /// Directory users upload into, where a script answering means a web
+        /// shell (repeatable; default: /uploads/, /userfiles/,
+        /// /sites/default/files/, /tmp/).
+        #[arg(long = "upload-dir", value_name = "PATH")]
+        upload_dirs: Vec<String>,
         /// Login path to watch (repeatable; default: /login, /signin,
         /// /wp-login.php, /xmlrpc.php, /api/login and similar).
         #[arg(long = "login-path", value_name = "PATH")]
@@ -103,6 +113,20 @@ enum Cmd {
         jail: String,
         #[command(flatten)]
         enforce: enforce::Opts,
+    },
+    /// Find web shells on disk: request input run as code or commands,
+    /// obfuscated eval, reverse shells, scripts in upload directories, PHP in
+    /// images. Reports only.
+    WebshellScan {
+        /// Web roots to scan, e.g. /var/www.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Upload directory (repeatable; default: /uploads/, /userfiles/,
+        /// /sites/default/files/, /tmp/).
+        #[arg(long = "upload-dir", value_name = "PATH")]
+        upload_dirs: Vec<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Ban IPs now, through fail2ban.
     Ban {
@@ -227,31 +251,34 @@ fn main() -> ExitCode {
             threshold,
             login_threshold,
             error_threshold,
-            mut login_paths,
+            burst_threshold,
+            upload_dirs,
+            login_paths,
             json,
             follow,
             window,
             jail,
             enforce,
         } => {
-            if login_paths.is_empty() {
-                login_paths = webwatch::DEFAULT_LOGIN_PATHS
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-            }
+            let rules = webwatch::Rules::new(login_paths, upload_dirs);
             let t = webwatch::Thresholds {
                 attack: threshold,
                 login: login_threshold,
                 error: error_threshold,
+                burst: burst_threshold,
             };
             if follow {
                 let w = Duration::from_secs(window.max(1));
-                webwatch::follow(&log, t, &login_paths, w, json, &jail, &enforce)
+                webwatch::follow(&log, t, &rules, w, json, &jail, &enforce)
             } else {
-                webwatch::run(&log, t, &login_paths, json, &jail, &enforce)
+                webwatch::run(&log, t, &rules, json, &jail, &enforce)
             }
         }
+        Cmd::WebshellScan {
+            paths,
+            upload_dirs,
+            json,
+        } => webshell::run(&paths, &upload_dirs, json),
         Cmd::Ban {
             ips,
             jail,

@@ -19,7 +19,8 @@ reddog หาสิ่งที่ผิดอยู่แล้ว ส่วน
 | `redguard check-pkg <eco> <ชื่อ>` | พัฒนา | ก่อนติดตั้งแพ็กเกจ เช็กมัลแวร์ (OSV `MAL-*`) ชื่อเลียนแบบแพ็กเกจดัง และ CVE | exit 1 เมื่อเป็นมัลแวร์หรือชื่อเลียนแบบ |
 | `redguard fim init` / `fim check` | รันจริง | จด hash ของไฟล์สำคัญ แล้วตรวจว่ามีอะไรถูกแก้ เพิ่ม หรือลบ | ใส่ `--enforce`: หยุด (หรือ kill) process ที่รันไฟล์ที่ถูกเพิ่ม/แก้ |
 | `redguard ssh-watch` | รันจริง | นับการ login SSH ล้มเหลวต่อ IP จาก auth log | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
-| `redguard web-watch` | รันจริง | จับการโจมตีหน้าเว็บจาก access log ของ nginx/Apache: SQL injection, XSS, path traversal, command injection, Log4Shell, การหาไฟล์ `.env`/`.git`, เครื่องมือสแกน, การเดารหัสผ่านหน้า login, 404 ถี่ผิดปกติ | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
+| `redguard web-watch` | รันจริง | จับการโจมตีหน้าเว็บจาก access log ของ nginx/Apache: web shell ที่ทำงานอยู่, SQL injection, XSS, path traversal, command injection, Log4Shell, การหาไฟล์ `.env`/`.git`, เครื่องมือสแกน, การเดารหัสผ่านหน้า login, 404 ถี่ผิดปกติ, การยิงคำขอรัวด้วยความเร็วเครื่องจักร | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
+| `redguard webshell-scan <web root>` | รันจริง | หา web shell บนดิสก์: โค้ดที่รัน input จาก request, eval ที่ซ่อนโค้ด, reverse shell, script ในโฟลเดอร์อัปโหลด, PHP ที่ซ่อนในไฟล์รูป, `.htaccess` ที่ทำให้ไฟล์อื่นรันเป็น PHP | ไม่ แจ้งด้วย exit 1 |
 | `redguard ban` / `unban` / `bans` | รันจริง | แบนเอง ปลดแบน และดูรายการที่แบนอยู่พร้อมเหตุผล | ใช่ ผ่าน fail2ban |
 
 ## ติดตั้ง
@@ -52,6 +53,10 @@ sudo redguard ban 203.0.113.9 --reason "เจอในรายงาน"
 sudo redguard bans
 sudo redguard unban 203.0.113.9
 ```
+
+`web-watch` แบน IP ทันทีตั้งแต่คำขอแรกที่เรียก script ในโฟลเดอร์อัปโหลดแล้วได้คำตอบ 2xx (แปลว่ามี web shell ทำงานอยู่) และแบน IP ที่ยิงคำขอที่ไม่ใช่ไฟล์ asset เกิน 50 ครั้งใน 10 วินาที ซึ่งเป็นพฤติกรรมของเครื่องมือโจมตีอัตโนมัติอย่าง ARTEX ที่มักเปลี่ยน User-Agent หลบ ถ้าเว็บถูก search engine ไล่เก็บข้อมูลเร็ว ให้ใส่ช่วง IP ของ crawler ใน `--allow` หรือเพิ่ม `--burst-threshold`
+
+หา web shell บนดิสก์ด้วย `sudo redguard webshell-scan /var/www` คำสั่งนี้ไม่แก้ไฟล์ แค่พิมพ์คำสั่ง `chmod 000` ให้ตรวจก่อนรันเอง ทดสอบกับไฟล์ PHP จริง 2,216 ไฟล์ (WordPress, phpMyAdmin, Roundcube) แล้วไม่มีการแจ้งผิด
 
 `web-watch` และ `ban` ต้องใช้ fail2ban jail ชื่อ `redguard` ที่บล็อกทุกพอร์ต (jail `sshd` บล็อกแค่พอร์ต 22) ดูวิธีตั้งที่หัวข้อ "fail2ban jail" ใน README.md
 
