@@ -16,7 +16,9 @@ reddog finds what is already wrong. redguard stops new problems from getting in,
 | Command | Stage | What it does | Blocks? |
 | --- | --- | --- | --- |
 | `redguard hook install` | develop | git pre-commit hook: scans only the staged changes with reddog, offline | the commit, when it adds a secret or a high finding |
-| `redguard check-pkg <eco> <name>` | develop | before installing: known malware (OSV `MAL-*`), look-alike names of popular packages, known CVEs | exit 1 on malware or a look-alike |
+| `redguard check-pkg <eco> <name>` | develop | before installing: known malware (OSV), look-alike names of popular packages, known CVEs, a release younger than 3 days | exit 1 on malware, a look-alike or a too-new release |
+| `redguard check-lock` | develop, CI | every version pinned in your lock files: known malware, known CVEs, releases younger than 3 days (npm, PyPI), packages that run install scripts | exit 1 on malware or a too-new release |
+| `redguard check-ci` | develop, CI | risky GitHub Actions workflows: `pull_request_target` running PR code, script injection from issue/PR text, unpinned actions, no `permissions:` | exit 1 on a HIGH finding (`--strict`: on warnings too) |
 | `redguard fim init` / `fim check` | run | file integrity: SHA-256, size and mode of watched files, then what changed | with `--enforce`: freezes (or kills) processes running an added/modified file |
 | `redguard ssh-watch` | run | repeated failed SSH logins per IP from an auth log | with `--enforce`: bans the IPs through fail2ban |
 | `redguard web-watch` | run | attacks on a website from an nginx/Apache access log: live web shells, SQL injection, XSS, path traversal, command injection, Log4Shell, probes for `.env`/`.git`, scanners, login brute force, 404 floods, machine-speed bursts | with `--enforce`: bans the IPs through fail2ban |
@@ -64,7 +66,52 @@ redguard check-pkg npm lodash --version 4.17.15
 # ok     npm lodash: no malware or look-alike found
 ```
 
-Ecosystems: `npm`, `pip`/`PyPI`, `cargo`/`crates.io`, `gem`/`RubyGems`, `go`, `maven`, `nuget`, `composer`/`Packagist`. Look-alike detection covers the most installed npm, PyPI, crates.io and RubyGems packages. `--offline` skips OSV (look-alike check only). If OSV can't be reached the result is exit 3, never a pass, because malware was not ruled out.
+Ecosystems: `npm`, `pip`/`PyPI`, `cargo`/`crates.io`, `gem`/`RubyGems`, `go`, `maven`, `nuget`, `composer`/`Packagist`. Look-alike detection covers the most installed npm, PyPI, crates.io and RubyGems packages. `--offline` skips OSV and the registry (look-alike check only). If OSV or the registry can't be reached the result is exit 3, never a pass, because malware was not ruled out. Without `--version`, malware published only as some versions of a real package (like chalk 5.6.1 in the September 2025 takeover) is a warning naming those versions; pass `--version` to check the one you install.
+
+For npm and PyPI it also asks the registry when the version (default: the latest) was published, and blocks one younger than `--min-age` (default `3d`; `0` turns it off):
+
+```bash
+redguard check-pkg npm some-lib
+# BLOCK  some-lib 2.4.1 was published 6h ago, newer than --min-age 3d
+# ok     some-lib 2.4.0 older than 3d                  (an older release)
+```
+
+## Develop: check every version in your lock files
+
+The worms that hit npm and PyPI in 2025 and 2026 publish a poisoned release of a real, popular package from a stolen maintainer token, and it is pulled in by everyone who installs in the hours before it is found and removed. Most are found and pulled within hours to a day or two. Not installing a version until it is a few days old avoids nearly all of them; it is what pnpm's `minimumReleaseAge`, Yarn's `npmMinimalAgeGate` and uv's `exclude-newer` do for their own installs. `check-lock` applies that rule to every version your lock files pin, transitive ones included, for any package manager:
+
+```bash
+redguard check-lock                  # lock files in this directory
+# BLOCK  npm chalk 5.6.1: known malicious (MAL-2025-46969)
+# BLOCK  PyPI boto3 1.44.20: published 7h ago, newer than --min-age 3d
+# BLOCK  npm accepts 1.3.9: published 8h ago, newer than --min-age 3d
+# warn   npm lodash 4.17.15: GHSA-..., GHSA-...     (known vulnerabilities)
+# warn   1 package(s) run a script on install: esbuild
+# warn   not pinned to one version, not checked: flask>=2
+```
+
+- Reads `package-lock.json`, `yarn.lock` (classic and berry), `pnpm-lock.yaml`, `requirements*.txt`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `Cargo.lock`, `composer.lock`, `Gemfile.lock`. Workspace, linked, git and URL entries are skipped and counted.
+- Blocks (exit 1): a version OSV lists as malware in any ecosystem (a `MAL-*` advisory, or a GitHub advisory of the malicious-code CWEs or titled as malware, like crossenv's), or an npm/PyPI version younger than `--min-age` (default `3d`; `0` turns it off).
+- Warns: known vulnerabilities, packages that run install scripts (where the lock file records it: npm, pnpm), and `requirements.txt` lines not pinned with `==`.
+- An urgent fix can't wait three days: `--allow-new lodash` (repeatable) lets that package through, `--allow-new '@types/*'` a whole scope.
+- `--offline` makes no network requests: install scripts and unpinned entries only.
+- A lookup that fails is exit 3, never a pass.
+- Run it in CI after the lock file changes, and before `npm ci`, so a poisoned version never runs its install script on the build machine.
+- Behind a TLS-inspecting proxy, point `SSL_CERT_FILE` at its CA bundle.
+
+## Develop: check GitHub Actions workflows
+
+```bash
+redguard check-ci                    # .github/workflows in this repository
+# HIGH   .github/workflows/pr.yml:9  a pull_request_target/workflow_run workflow checks out the pull request's code: it runs with this repository's secrets
+# HIGH   .github/workflows/pr.yml:10  script injection: `github.event.pull_request.title` is written by outsiders; pass it through `env:` and quote "$VAR"
+# warn   .github/workflows/pr.yml:1  no top-level `permissions:`: the token gets the repository default; ...
+# warn   .github/workflows/pr.yml:7  `actions/checkout@v4` is not pinned to a commit SHA: a moved tag would run new code
+```
+
+- HIGH (exit 1): `pull_request_target` or `workflow_run` that checks out the pull request's head, and text an outsider controls (issue and PR titles and bodies, comments, branch names, commit messages) put into `run:` or `script:` through `${{ }}`.
+- Warnings: actions not pinned to a full commit SHA (a moved tag runs someone else's code, as with `tj-actions/changed-files`), no top-level `permissions:`, `curl … | sh`.
+- `--strict` fails on warnings too.
 
 ## Run: notice changes and attacks
 
@@ -210,7 +257,7 @@ redguard reads logs, so it acts on an attacker *after* their first requests were
 | Ban engine | redguard `--follow --enforce`, or CrowdSec with its community blocklist | repeat attackers, brute force, scanners |
 | Host | default-deny firewall, key-only SSH, redguard `fim --enforce` | open ports, dropped backdoors |
 | Data | least-privilege database users, outbound (egress) firewall, MFA | stolen data leaving even after a break-in |
-| Development | redguard `hook` and `check-pkg` | the vulnerability never shipping |
+| Development | redguard `hook`, `check-pkg`, `check-lock`, `check-ci` | the vulnerability, a poisoned package or a hijacked workflow never shipping |
 
 ## Exit codes
 
@@ -224,6 +271,9 @@ redguard reads logs, so it acts on an attacker *after* their first requests were
 
 - The pre-commit hook judges whole staged files, so an old finding in a file you touch also counts; accept it in `reddog.toml` or fix it.
 - Look-alike detection compares against a built-in list of popular names; a miss only means no warning.
+- Release age is checked for npm and PyPI only; other ecosystems get the malware and vulnerability checks. `check-lock` doesn't read `go.sum`, Maven, Gradle or NuGet lock files yet.
+- A poisoned release older than `--min-age` that nobody has reported yet passes: the age rule buys time for it to be found, it doesn't inspect code. OSV knows only what has been reported.
+- `check-ci` reads workflow YAML line by line, not as a full parser, and only GitHub Actions. It doesn't follow reusable workflows or composite actions into other repositories.
 - File integrity sees changes between two checks, not who made them or when. Keep the baseline where an attacker on the host can't rewrite it.
 - `ssh-watch` reads OpenSSH log lines (`Failed password`, `Failed publickey`, `Invalid user`). It sees only SSH on this host, not attacks on web logins or cloud accounts.
 - Without `--follow`, `ssh-watch --enforce` and `web-watch --enforce` count the whole log each run, so an IP still in today's log is banned again after its ban expires. `--follow` doesn't.

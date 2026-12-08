@@ -16,7 +16,9 @@ reddog หาสิ่งที่ผิดอยู่แล้ว ส่วน
 | คำสั่ง | ช่วง | ทำอะไร | บล็อกไหม |
 | --- | --- | --- | --- |
 | `redguard hook install` | พัฒนา | ติดตั้ง pre-commit hook สแกนเฉพาะไฟล์ที่ stage ด้วย reddog แบบ offline | บล็อก commit ที่เพิ่ม secret หรือช่องโหว่ระดับสูง |
-| `redguard check-pkg <eco> <ชื่อ>` | พัฒนา | ก่อนติดตั้งแพ็กเกจ เช็กมัลแวร์ (OSV `MAL-*`) ชื่อเลียนแบบแพ็กเกจดัง และ CVE | exit 1 เมื่อเป็นมัลแวร์หรือชื่อเลียนแบบ |
+| `redguard check-pkg <eco> <ชื่อ>` | พัฒนา | ก่อนติดตั้งแพ็กเกจ เช็กมัลแวร์ (OSV) ชื่อเลียนแบบแพ็กเกจดัง CVE และเวอร์ชันที่เพิ่งออกไม่ถึง 3 วัน | exit 1 เมื่อเป็นมัลแวร์ ชื่อเลียนแบบ หรือเวอร์ชันใหม่เกินไป |
+| `redguard check-lock` | พัฒนา, CI | ทุกเวอร์ชันใน lock file: มัลแวร์ CVE เวอร์ชันที่ออกไม่ถึง 3 วัน (npm, PyPI) และแพ็กเกจที่รัน script ตอนติดตั้ง | exit 1 เมื่อเจอมัลแวร์หรือเวอร์ชันใหม่เกินไป |
+| `redguard check-ci` | พัฒนา, CI | workflow ของ GitHub Actions ที่เสี่ยง: `pull_request_target` ที่รันโค้ดจาก PR, script injection จากชื่อ issue/PR, action ที่ไม่ pin SHA, ไม่มี `permissions:` | exit 1 เมื่อเจอระดับ HIGH (`--strict`: เตือนก็ fail) |
 | `redguard fim init` / `fim check` | รันจริง | จด hash ของไฟล์สำคัญ แล้วตรวจว่ามีอะไรถูกแก้ เพิ่ม หรือลบ | ใส่ `--enforce`: หยุด (หรือ kill) process ที่รันไฟล์ที่ถูกเพิ่ม/แก้ |
 | `redguard ssh-watch` | รันจริง | นับการ login SSH ล้มเหลวต่อ IP จาก auth log | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
 | `redguard web-watch` | รันจริง | จับการโจมตีหน้าเว็บจาก access log ของ nginx/Apache: web shell ที่ทำงานอยู่, SQL injection, XSS, path traversal, command injection, Log4Shell, การหาไฟล์ `.env`/`.git`, เครื่องมือสแกน, การเดารหัสผ่านหน้า login, 404 ถี่ผิดปกติ, การยิงคำขอรัวด้วยความเร็วเครื่องจักร | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
@@ -37,6 +39,8 @@ pre-commit hook ต้องมี [reddog](https://github.com/dek1billiontoken/
 redguard hook install                      # ใน repo ของคุณ
 redguard hook baseline                     # repo เดิมที่มีปัญหาอยู่แล้ว: บันทึกไว้ ให้บล็อกเฉพาะของใหม่ (commit ไฟล์ .redguard/reddog-baseline.json)
 redguard check-pkg pip reqeusts            # BLOCK: เลียนแบบ "requests"
+redguard check-lock                        # ทุกเวอร์ชันใน lock file ของโปรเจกต์
+redguard check-ci                          # workflow ใน .github/workflows
 sudo redguard fim init --baseline /var/lib/redguard/fim.json /etc
 sudo redguard fim check --baseline /var/lib/redguard/fim.json
 sudo redguard ssh-watch --log /var/log/auth.log
@@ -54,6 +58,8 @@ sudo redguard ban 203.0.113.9 --reason "เจอในรายงาน"
 sudo redguard bans
 sudo redguard unban 203.0.113.9
 ```
+
+worm ที่ระบาดใน npm และ PyPI ปี 2025–2026 ขโมย token ของผู้ดูแลแพ็กเกจดังแล้วปล่อยเวอร์ชันที่ฝังมัลแวร์ ใครติดตั้งในช่วงไม่กี่ชั่วโมงก่อนถูกจับได้ก็โดน `check-lock` จึงบล็อกเวอร์ชันที่ออกไม่ถึง `--min-age` (ค่าเริ่มต้น `3d`) ทุกตัวใน lock file รวมถึง dependency ทางอ้อม ถ้าต้องใช้เวอร์ชันใหม่ด่วน (เช่นแพตช์ความปลอดภัย) ใส่ `--allow-new <ชื่อ>` หรือ `--allow-new '@scope/*'` ควรรันใน CI ก่อน `npm ci` ส่วน `--offline` ไม่ต่อเน็ตเลย เช็กได้แค่ install script และบรรทัดที่ไม่ pin เวอร์ชัน อายุเวอร์ชันเช็กได้เฉพาะ npm และ PyPI
 
 `web-watch` แบน IP ทันทีตั้งแต่คำขอแรกที่เรียก script ในโฟลเดอร์อัปโหลดแล้วได้คำตอบ 2xx (แปลว่ามี web shell ทำงานอยู่) และแบน IP ที่ยิงคำขอที่ไม่ใช่ไฟล์ asset เกิน 50 ครั้งใน 10 วินาที ซึ่งเป็นพฤติกรรมของเครื่องมือโจมตีอัตโนมัติอย่าง ARTEX ที่มักเปลี่ยน User-Agent หลบ ถ้าเว็บถูก search engine ไล่เก็บข้อมูลเร็ว ให้ใส่ช่วง IP ของ crawler ใน `--allow` หรือเพิ่ม `--burst-threshold`
 
