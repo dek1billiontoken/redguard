@@ -215,7 +215,9 @@ pub struct State<'a> {
     sessions: HashMap<String, Session>,
     overview: Option<(Instant, Value)>,
     doctor: Option<(Instant, Value)>,
-    failed_logins: Vec<Instant>,
+    /// Failed logins in the last minute, per client (see `client`), so one
+    /// client's guessing never locks the others out.
+    failed_logins: HashMap<IpAddr, Vec<Instant>>,
     runner: &'a mut dyn Runner,
     /// `/` on a real host; a temp dir in tests (for `doctor`).
     root: PathBuf,
@@ -285,7 +287,7 @@ impl<'a> State<'a> {
             sessions: HashMap::new(),
             overview: None,
             doctor: None,
-            failed_logins: Vec::new(),
+            failed_logins: HashMap::new(),
             runner,
             root,
         }
@@ -357,10 +359,9 @@ impl<'a> State<'a> {
                 if self.session(req).is_some() {
                     return Resp::redirect("/");
                 }
-                return match req.query("token") {
-                    Some(t) => self.login(req, &t),
-                    None => self.login_page(200, req.query("failed").is_some()),
-                };
+                // The token is taken only from a POST body, never from a URL
+                // that ends up in proxy logs and browser history.
+                return self.login_page(200, req.query("failed").is_some());
             }
             ("POST", "/login") => {
                 if !Self::origin_ok(req) {
@@ -436,9 +437,18 @@ impl<'a> State<'a> {
 
     fn login(&mut self, req: &Req, token: &str) -> Resp {
         let now = Instant::now();
-        self.failed_logins
-            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
-        if self.failed_logins.len() >= LOGIN_FAILS {
+        let minute = Duration::from_secs(60);
+        self.failed_logins.retain(|_, ts| {
+            ts.retain(|t| now.duration_since(*t) < minute);
+            !ts.is_empty()
+        });
+        if self.failed_logins.len() > 4096 {
+            // Many clients at once: forget rather than grow (a 256-bit token
+            // can't be guessed anyway; the limit only slows noise).
+            self.failed_logins.clear();
+        }
+        let client = Self::client(req);
+        if self.failed_logins.get(&client).map_or(0, Vec::len) >= LOGIN_FAILS {
             return Resp::new(
                 429,
                 "text/plain; charset=utf-8",
@@ -446,7 +456,7 @@ impl<'a> State<'a> {
             );
         }
         if !ct_eq(token.trim().as_bytes(), self.token.as_bytes()) {
-            self.failed_logins.push(now);
+            self.failed_logins.entry(client).or_default().push(now);
             eprintln!(
                 "redguard web: failed login from {}",
                 req.peer.map_or("?".into(), |p| p.to_string())
@@ -479,6 +489,22 @@ impl<'a> State<'a> {
                 SESSION_TTL.as_secs()
             ),
         )
+    }
+
+    /// The one client a request is counted against: the peer, or behind a
+    /// local reverse proxy the address it names (X-Real-IP, else the last
+    /// X-Forwarded-For entry, the one the proxy added).
+    fn client(req: &Req) -> IpAddr {
+        let peer = req.peer.unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        if !peer.is_loopback() {
+            return peer;
+        }
+        let real = req.header("x-real-ip").and_then(|v| v.trim().parse().ok());
+        let fwd = req
+            .header("x-forwarded-for")
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(|v| v.trim().parse().ok());
+        real.or(fwd).unwrap_or(peer)
     }
 
     /// The addresses the request comes from, which must never be banned
@@ -825,12 +851,25 @@ pub fn serve(cfg: Config) -> Result<u8> {
     }
     let mut runner = enforce::System;
     let mut state = State::new(cfg, token, &mut runner, PathBuf::from("/"));
-    for mut rq in server.incoming_requests() {
-        let resp = match to_req(&mut rq) {
+    // Bodies are read and responses written on their own threads, so a
+    // client that stalls mid-request holds up only itself; `State` stays on
+    // this thread and handles one complete request at a time.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut rq in server.incoming_requests() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let req = to_req(&mut rq);
+                let _ = tx.send((rq, req));
+            });
+        }
+    });
+    for (rq, req) in rx {
+        let resp = match req {
             Ok(req) => state.handle(&req),
             Err(r) => harden(r),
         };
-        respond(rq, resp);
+        std::thread::spawn(move || respond(rq, resp));
     }
     Ok(0)
 }
@@ -980,6 +1019,21 @@ mod tests {
         }
         let r = st.handle(&req("POST", "/login", &[], &format!("token={TOKEN}")));
         assert_eq!(r.status, 429);
+        // Another client is not locked out, nor one named by a local proxy.
+        let mut other = req("POST", "/login", &[], &format!("token={TOKEN}"));
+        other.peer = Some("192.0.2.10".parse().unwrap());
+        assert_eq!(st.handle(&other).status, 303);
+        let proxied = req(
+            "POST",
+            "/login",
+            &[("x-real-ip", "198.51.100.20")],
+            &format!("token={TOKEN}"),
+        );
+        assert_eq!(st.handle(&proxied).status, 303);
+        // The token is never read from a URL.
+        let r = st.handle(&req("GET", &format!("/login?token={TOKEN}"), &[], ""));
+        assert_eq!(r.status, 200);
+        assert!(header(&r, "set-cookie").is_none());
     }
 
     #[test]

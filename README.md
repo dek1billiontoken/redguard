@@ -321,7 +321,7 @@ server {
     deny all;
     location / {
         proxy_pass http://127.0.0.1:8765;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;   # with the port, so the Origin check matches on any port
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
     }
@@ -373,7 +373,7 @@ Panels read the last 32 MB of `--access-log` (default `/var/log/nginx/access.log
 - Look-alike detection compares against a built-in list of popular names; a miss only means no warning.
 - Release age is checked for npm and PyPI only; other ecosystems get the malware and vulnerability checks. `check-lock` doesn't read `go.sum`, Maven, Gradle or NuGet lock files yet.
 - A poisoned release older than `--min-age` that nobody has reported yet passes: the age rule buys time for it to be found, it doesn't inspect code. OSV knows only what has been reported.
-- `web` serves one request at a time and has no request timeouts, and it doesn't speak HTTPS itself. Keep it on loopback behind an SSH tunnel or a reverse proxy, as above.
+- `web` handles one request at a time (a client that stalls mid-request holds up only its own connection) and doesn't speak HTTPS itself. Keep it on loopback behind an SSH tunnel or a reverse proxy, as above.
 - `doctor` looks for known risks, not for everything: a database on an unusual port isn't named (it shows in the "reachable from outside" list), and it reads only TCP sockets. Automatic updates are checked on Debian/Ubuntu and RHEL/Fedora families.
 - `check-ci` reads workflow YAML line by line, not as a full parser, and only GitHub Actions. It doesn't follow reusable workflows or composite actions into other repositories.
 - File integrity sees changes between two checks, not who made them or when. Keep the baseline where an attacker on the host can't rewrite it.
