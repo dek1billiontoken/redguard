@@ -316,6 +316,14 @@ fn execute(actions: &[Action], dry_run: bool, audit: &mut Audit, r: &mut dyn Run
     failed
 }
 
+/// Checks up front what a live watch would need to act: a valid allowlist
+/// and a writable audit log. Without it the first ban would fail hours in.
+pub fn preflight(opts: &Opts) -> Result<()> {
+    allowlist(&opts.allow)?;
+    Audit::open(&opts.audit_log, opts.dry_run)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------- ssh bans
 
 /// Bans `(ip, reason)` pairs in `jail`, skipping allowlisted IPs (reported).
