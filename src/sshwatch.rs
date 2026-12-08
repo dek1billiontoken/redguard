@@ -75,6 +75,9 @@ pub fn follow(
     jail: &str,
     opts: &enforce::Opts,
 ) -> Result<u8> {
+    if opts.enforce {
+        enforce::preflight(opts)?;
+    }
     let mut w = follow::Window::new(window);
     let secs = window.as_secs();
     follow::run(log, |line, now| {
