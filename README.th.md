@@ -25,6 +25,7 @@ reddog หาสิ่งที่ผิดอยู่แล้ว ส่วน
 | `redguard webshell-scan <web root>` | รันจริง | หา web shell บนดิสก์: โค้ดที่รัน input จาก request, eval ที่ซ่อนโค้ด, reverse shell, script ในโฟลเดอร์อัปโหลด, PHP ที่ซ่อนในไฟล์รูป, `.htaccess` ที่ทำให้ไฟล์อื่นรันเป็น PHP | ไม่ แจ้งด้วย exit 1 |
 | `redguard ban` / `unban` / `bans` | รันจริง | แบนเอง ปลดแบน และดูรายการที่แบนอยู่พร้อมเหตุผล | ใช่ ผ่าน fail2ban |
 | `redguard doctor` | รันจริง | ตรวจความปลอดภัยของเครื่อง: SSH ที่ให้ root หรือรหัสผ่าน login ได้, fail2ban และ jail, firewall ที่บล็อกเป็นค่าเริ่มต้น, อัปเดตความปลอดภัยอัตโนมัติ, ฐานข้อมูลหรือพอร์ตผู้ดูแลที่เปิดออกเน็ต | ไม่แก้อะไร exit 1 เมื่อเจอระดับ HIGH |
+| `redguard web` | รันจริง | หน้าเว็บ dashboard: ใครถูกแบนและเพราะอะไร, ผู้โจมตีเว็บและ SSH ตอนนี้, ผลตรวจเครื่อง, ทุก action ที่ทำไป กดแบน/ปลดแบนได้ทันที มีภาษาไทย | ใช่ ผ่าน fail2ban ด้วยตัวกันพลาดชุดเดียวกัน |
 
 ## ติดตั้ง
 
@@ -55,6 +56,10 @@ sudo redguard fim check --baseline /var/lib/redguard/fim.json --enforce
 # เฝ้าแบบ real-time (ควรตั้งเป็น systemd service ดูตัวอย่างใน README.md)
 sudo redguard web-watch --log /var/log/nginx/access.log --follow --enforce
 
+# หน้าเว็บ dashboard (เปิดจากเครื่องตัวเองผ่าน SSH tunnel)
+sudo redguard web
+ssh -L 8765:127.0.0.1:8765 you@server     # รันบนเครื่องคุณ แล้วเปิด http://127.0.0.1:8765
+
 # แบน / ปลดแบน / ดูรายการ
 sudo redguard ban 203.0.113.9 --reason "เจอในรายงาน"
 sudo redguard bans
@@ -64,6 +69,8 @@ sudo redguard unban 203.0.113.9
 worm ที่ระบาดใน npm และ PyPI ปี 2025–2026 ขโมย token ของผู้ดูแลแพ็กเกจดังแล้วปล่อยเวอร์ชันที่ฝังมัลแวร์ ใครติดตั้งในช่วงไม่กี่ชั่วโมงก่อนถูกจับได้ก็โดน `check-lock` จึงบล็อกเวอร์ชันที่ออกไม่ถึง `--min-age` (ค่าเริ่มต้น `3d`) ทุกตัวใน lock file รวมถึง dependency ทางอ้อม ถ้าต้องใช้เวอร์ชันใหม่ด่วน (เช่นแพตช์ความปลอดภัย) ใส่ `--allow-new <ชื่อ>` หรือ `--allow-new '@scope/*'` ควรรันใน CI ก่อน `npm ci` ส่วน `--offline` ไม่ต่อเน็ตเลย เช็กได้แค่ install script และบรรทัดที่ไม่ pin เวอร์ชัน อายุเวอร์ชันเช็กได้เฉพาะ npm และ PyPI
 
 `doctor` อ่านอย่างเดียว ไม่แก้ config และไม่ต่อเน็ต บอกวิธีแก้ทุกข้อที่เจอ เช่น Redis/MongoDB/MySQL ที่ฟังทุก interface (โดนยึดบ่อยที่สุด), root login ด้วยรหัสผ่าน, ไม่มี jail `sshd`/`redguard` ทำให้ `--enforce` แบนไม่ได้ ควรรันด้วย `sudo` ไม่งั้นบางข้อเช็กไม่ได้ (แสดงเป็น `skip` และ exit 3)
+
+หน้าเว็บ `redguard web` ฟังเฉพาะ `127.0.0.1` เพื่อความปลอดภัย ให้เปิดผ่าน SSH tunnel หรือ reverse proxy ที่เป็น HTTPS (ใส่ `--host ชื่อโดเมน`) เข้าสู่ระบบด้วยโทเค็นใน `/etc/redguard/web.token` (สร้างให้อัตโนมัติ ดูด้วย `sudo cat`) ทุกการแบนผ่าน fail2ban ลง audit log และไม่แบน IP ใน allowlist หรือ IP ที่คุณใช้เปิดหน้าเว็บอยู่ ใส่ `--read-only` ถ้าอยากให้ดูได้อย่างเดียว ข้อความจากผู้โจมตี (เช่น `<script>`) แสดงเป็นตัวอักษรเท่านั้น ไม่ถูกรัน
 
 `web-watch` แบน IP ทันทีตั้งแต่คำขอแรกที่เรียก script ในโฟลเดอร์อัปโหลดแล้วได้คำตอบ 2xx (แปลว่ามี web shell ทำงานอยู่) และแบน IP ที่ยิงคำขอที่ไม่ใช่ไฟล์ asset เกิน 50 ครั้งใน 10 วินาที ซึ่งเป็นพฤติกรรมของเครื่องมือโจมตีอัตโนมัติอย่าง ARTEX ที่มักเปลี่ยน User-Agent หลบ ถ้าเว็บถูก search engine ไล่เก็บข้อมูลเร็ว ให้ใส่ช่วง IP ของ crawler ใน `--allow` หรือเพิ่ม `--burst-threshold`
 

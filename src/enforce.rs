@@ -450,10 +450,10 @@ fn ago(secs: u64) -> String {
 }
 
 /// Currently banned IPs in `jail`, with redguard's reason where it has one.
-pub fn list_bans(jail: &str, audit_log: &Path, json: bool, runner: &mut dyn Runner) -> Result<u8> {
+pub fn bans(jail: &str, audit_log: &Path, runner: &mut dyn Runner) -> Result<Vec<Ban>> {
     let out = runner.run(&["fail2ban-client", "status", jail].map(String::from))?;
     let reasons = audit_reasons(audit_log);
-    let bans: Vec<Ban> = parse_status(&out)
+    Ok(parse_status(&out)
         .into_iter()
         .map(|ip| {
             let r = reasons.get(&ip);
@@ -463,7 +463,12 @@ pub fn list_bans(jail: &str, audit_log: &Path, json: bool, runner: &mut dyn Runn
                 ip,
             }
         })
-        .collect();
+        .collect())
+}
+
+/// `redguard bans`: prints `bans`.
+pub fn list_bans(jail: &str, audit_log: &Path, json: bool, runner: &mut dyn Runner) -> Result<u8> {
+    let bans = bans(jail, audit_log, runner)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&bans)?);
     } else if bans.is_empty() {

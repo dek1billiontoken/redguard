@@ -24,6 +24,7 @@ reddog finds what is already wrong. redguard stops new problems from getting in,
 | `redguard web-watch` | run | attacks on a website from an nginx/Apache access log: live web shells, SQL injection, XSS, path traversal, command injection, Log4Shell, probes for `.env`/`.git`, scanners, login brute force, 404 floods, machine-speed bursts | with `--enforce`: bans the IPs through fail2ban |
 | `redguard webshell-scan <web root>` | run | web shells on disk: request input run as code or commands, obfuscated eval, reverse shells, scripts in upload directories, PHP hidden in images, `.htaccess` that makes files run as PHP | no, exit 1 when found |
 | `redguard doctor` | run | the host itself: SSH root and password logins, fail2ban and its jails, a default-deny firewall, automatic security updates, databases and admin ports open to the network | no, exit 1 on a HIGH finding; changes nothing |
+| `redguard web` | run | dashboard in the browser: who is banned and why, web and SSH attackers right now, the host check, every action taken; ban and unban with a click, in English or Thai | yes, through fail2ban, with the same safeguards |
 | `redguard ban` / `unban` / `bans` | run | ban or lift a ban by hand, list who is banned and why | yes, through fail2ban |
 
 ## Install
@@ -286,10 +287,77 @@ redguard reads logs, so it acts on an attacker *after* their first requests were
 | --- | --- | --- |
 | In front | a CDN (e.g. Cloudflare) | DDoS, bots, rate limits before traffic reaches you |
 | At the web server | ModSecurity or Coraza with the OWASP Core Rule Set | SQLi, XSS and similar on the first request |
-| Ban engine | redguard `--follow --enforce`, or CrowdSec with its community blocklist | repeat attackers, brute force, scanners |
+| Ban engine | redguard `--follow --enforce` and `web` to watch and act by hand, or CrowdSec with its community blocklist | repeat attackers, brute force, scanners |
 | Host | default-deny firewall, key-only SSH, automatic updates (redguard `doctor` checks all three), redguard `fim --enforce` | open ports, guessed passwords, known exploits, dropped backdoors |
 | Data | least-privilege database users, outbound (egress) firewall, MFA | stolen data leaving even after a break-in |
 | Development | redguard `hook`, `check-pkg`, `check-lock`, `check-ci` | the vulnerability, a poisoned package or a hijacked workflow never shipping |
+
+## Run: the dashboard (`web`)
+
+```bash
+sudo redguard web
+# redguard web: listening on http://127.0.0.1:8765/
+#   login token: /etc/redguard/web.token (just created; read it with `sudo cat /etc/redguard/web.token`)
+#   from your computer: ssh -L 8765:127.0.0.1:8765 <this server>, then open http://127.0.0.1:8765/
+```
+
+One page, refreshed every 15 seconds, in English or Thai, light or dark, and usable on a phone:
+
+- **Summary**: IPs banned now, web attackers, SSH attackers, host-check findings.
+- **Attacks on the website**: each attacking IP from the end of the access log, worst first, with what it tried (live web shells first) and the requests it sent. **Ban** is one click.
+- **SSH login failures**: IPs with 5+ failed logins and the user names they tried. **Ban** goes into the `sshd` jail.
+- **Banned IPs** per jail, with redguard's reason and when; **Unban** is one click. **Ban an IP** by hand.
+- **Host check**: `doctor`'s findings with their fixes.
+- **Recent actions**: everything redguard did (`--enforce`, `ban`, `unban`, the dashboard), from the audit log, with its undo command.
+
+**Reaching it.** It listens on `127.0.0.1` only. From your computer, the simplest way is an SSH tunnel: `ssh -L 8765:127.0.0.1:8765 you@server`, then open http://127.0.0.1:8765. For a permanent address, put it behind an HTTPS reverse proxy that only your own IPs can reach, and name the host:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name guard.example.com;
+    # ssl_certificate / ssl_certificate_key ...
+    allow 198.51.100.0/24;    # your office or VPN
+    deny all;
+    location / {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_set_header Host $http_host;   # with the port, so the Origin check matches on any port
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}
+```
+
+```bash
+sudo redguard web --host guard.example.com
+```
+
+As a service, `/etc/systemd/system/redguard-dashboard.service` (run `sudo redguard web` once first, so it creates the token):
+
+```ini
+[Unit]
+Description=redguard dashboard
+After=fail2ban.service
+
+[Service]
+ExecStart=/usr/local/bin/redguard web --allow 10.0.0.0/8
+Restart=on-failure
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+**How it is locked down.** The dashboard can ban IPs, so it is a way into the server and is treated as one:
+
+- Loopback only unless `--allow-remote`. It speaks plain HTTP: anywhere else, use the tunnel or HTTPS.
+- Login with a random 256-bit token kept in a mode-600 file. After 10 wrong tokens in a minute, logins are refused for that minute. Sessions are 12-hour `HttpOnly`, `SameSite=Strict` cookies, kept in memory: a restart logs everyone out.
+- Every change needs the session's CSRF token and a same-site `Origin`. Requests for any Host other than `127.0.0.1`, `localhost`, `::1` or a `--host` name are refused, which stops DNS rebinding.
+- Strict Content-Security-Policy: no inline script, nothing from other sites. Attacker-written text (request lines, SSH user names) is only ever set as text, never as HTML.
+- Ban and unban go through the same code as `redguard ban`: fail2ban only, the allowlist (plus the address you use the dashboard from, and behind a local proxy the client it names), and the audit log with the undo command. Bans are refused for jails not given with `--jail`. `--read-only` turns them off.
+- The token is never printed.
+
+Panels read the last 32 MB of `--access-log` (default `/var/log/nginx/access.log`) and `--auth-log` (default `/var/log/auth.log`). `--jail` (repeatable, default `redguard` and `sshd`) picks the jails shown.
 
 ## Exit codes
 
@@ -305,6 +373,7 @@ redguard reads logs, so it acts on an attacker *after* their first requests were
 - Look-alike detection compares against a built-in list of popular names; a miss only means no warning.
 - Release age is checked for npm and PyPI only; other ecosystems get the malware and vulnerability checks. `check-lock` doesn't read `go.sum`, Maven, Gradle or NuGet lock files yet.
 - A poisoned release older than `--min-age` that nobody has reported yet passes: the age rule buys time for it to be found, it doesn't inspect code. OSV knows only what has been reported.
+- `web` handles one request at a time (a client that stalls mid-request holds up only its own connection) and doesn't speak HTTPS itself. Keep it on loopback behind an SSH tunnel or a reverse proxy, as above.
 - `doctor` looks for known risks, not for everything: a database on an unusual port isn't named (it shows in the "reachable from outside" list), and it reads only TCP sockets. Automatic updates are checked on Debian/Ubuntu and RHEL/Fedora families.
 - `check-ci` reads workflow YAML line by line, not as a full parser, and only GitHub Actions. It doesn't follow reusable workflows or composite actions into other repositories.
 - File integrity sees changes between two checks, not who made them or when. Keep the baseline where an attacker on the host can't rewrite it.
