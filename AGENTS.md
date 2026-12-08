@@ -11,6 +11,7 @@ cargo fmt && cargo clippy --all-targets && cargo test   # must stay warning-free
 - `src/lockfile.rs` — lock file parsers (npm v1–v3, yarn classic/berry, pnpm v5–v9, requirements, Pipfile.lock, poetry/uv/Cargo, composer, Gemfile.lock) → `Dep {eco, name, version, install_script}`. Non-registry entries (workspace, link, git, URL) are skipped and counted, never guessed.
 - `src/supply.rs` — `check-lock`: OSV querybatch for every dep, then the records of non-`MAL-*` hits to spot GHSA malware (malware blocks, rest warn) and release age straight from the npm/PyPI registries (8 worker threads; npm abbreviated doc first, full doc only when it changed after the cutoff). `--allow-new` takes a name or `prefix*`. Install scripts and unpinned lines warn. `agent()` is the shared HTTP client: honors `SSL_CERT_FILE`.
 - `src/ci.rs` — `check-ci`: line-based GitHub Actions workflow check. HIGH: `pull_request_target`/`workflow_run` checking out the PR head, outsider-written `github.event.*` inside `run:`/`script:`. Warn: unpinned `uses:`, no top-level `permissions:`, download piped to a shell.
+- `src/doctor.rs` — `doctor`: read-only host check (sshd `-T` or config files with OpenSSH defaults, fail2ban jails, ufw/firewalld/nft/iptables default deny, unattended-upgrades/dnf-automatic, LISTEN sockets from `/proc/net/tcp*` against a list of risky ports). Files are read under `Host.root` and commands go through `Runner`, so tests use a fake host. HIGH exit 1, `skip` (not root) exit 3.
 - `src/fim.rs` — file integrity baseline (SHA-256, size, mode); symlinks not followed.
 - `src/sshwatch.rs` — failed SSH logins per IP from an auth log.
 - `src/webwatch.rs` — attacks per IP from an nginx/Apache common/combined access log: attack patterns on the twice-URL-decoded request line and UA (SQLi, XSS, traversal, injection, secret probes, scanners), POSTs to login paths, 400/404 bursts, live web shells (script under an upload dir, or a known shell name, answering 2xx: threshold 1), and bursts of non-asset requests per 10 s (log time in batch, arrival time with `--follow`). Sample targets printed with secret-looking query values masked.
@@ -27,5 +28,5 @@ cargo fmt && cargo clippy --all-targets && cargo test   # must stay warning-free
   - Every action is appended to the audit log with its undo command; if the log can't be opened, do nothing.
   - `--dry-run` acts on nothing. A failed action is reported (exit 3), never retried or escalated.
 - Exit codes: 0 clean, 1 blocked / found something, 3 error or check incomplete.
-- `check-pkg --offline`, `check-lock --offline`, `check-ci` and `hook run` make no network requests. A lookup that fails is exit 3, never a pass.
+- `check-pkg --offline`, `check-lock --offline`, `check-ci`, `doctor` and `hook run` make no network requests. A lookup that fails is exit 3, never a pass.
 - Never print a full secret; findings come from reddog, which masks them.

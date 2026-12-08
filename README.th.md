@@ -24,6 +24,7 @@ reddog หาสิ่งที่ผิดอยู่แล้ว ส่วน
 | `redguard web-watch` | รันจริง | จับการโจมตีหน้าเว็บจาก access log ของ nginx/Apache: web shell ที่ทำงานอยู่, SQL injection, XSS, path traversal, command injection, Log4Shell, การหาไฟล์ `.env`/`.git`, เครื่องมือสแกน, การเดารหัสผ่านหน้า login, 404 ถี่ผิดปกติ, การยิงคำขอรัวด้วยความเร็วเครื่องจักร | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
 | `redguard webshell-scan <web root>` | รันจริง | หา web shell บนดิสก์: โค้ดที่รัน input จาก request, eval ที่ซ่อนโค้ด, reverse shell, script ในโฟลเดอร์อัปโหลด, PHP ที่ซ่อนในไฟล์รูป, `.htaccess` ที่ทำให้ไฟล์อื่นรันเป็น PHP | ไม่ แจ้งด้วย exit 1 |
 | `redguard ban` / `unban` / `bans` | รันจริง | แบนเอง ปลดแบน และดูรายการที่แบนอยู่พร้อมเหตุผล | ใช่ ผ่าน fail2ban |
+| `redguard doctor` | รันจริง | ตรวจความปลอดภัยของเครื่อง: SSH ที่ให้ root หรือรหัสผ่าน login ได้, fail2ban และ jail, firewall ที่บล็อกเป็นค่าเริ่มต้น, อัปเดตความปลอดภัยอัตโนมัติ, ฐานข้อมูลหรือพอร์ตผู้ดูแลที่เปิดออกเน็ต | ไม่แก้อะไร exit 1 เมื่อเจอระดับ HIGH |
 
 ## ติดตั้ง
 
@@ -41,6 +42,7 @@ redguard hook baseline                     # repo เดิมที่มีป
 redguard check-pkg pip reqeusts            # BLOCK: เลียนแบบ "requests"
 redguard check-lock                        # ทุกเวอร์ชันใน lock file ของโปรเจกต์
 redguard check-ci                          # workflow ใน .github/workflows
+sudo redguard doctor                       # ตรวจเครื่อง: SSH, fail2ban, firewall, อัปเดต, พอร์ตที่เปิด
 sudo redguard fim init --baseline /var/lib/redguard/fim.json /etc
 sudo redguard fim check --baseline /var/lib/redguard/fim.json
 sudo redguard ssh-watch --log /var/log/auth.log
@@ -60,6 +62,8 @@ sudo redguard unban 203.0.113.9
 ```
 
 worm ที่ระบาดใน npm และ PyPI ปี 2025–2026 ขโมย token ของผู้ดูแลแพ็กเกจดังแล้วปล่อยเวอร์ชันที่ฝังมัลแวร์ ใครติดตั้งในช่วงไม่กี่ชั่วโมงก่อนถูกจับได้ก็โดน `check-lock` จึงบล็อกเวอร์ชันที่ออกไม่ถึง `--min-age` (ค่าเริ่มต้น `3d`) ทุกตัวใน lock file รวมถึง dependency ทางอ้อม ถ้าต้องใช้เวอร์ชันใหม่ด่วน (เช่นแพตช์ความปลอดภัย) ใส่ `--allow-new <ชื่อ>` หรือ `--allow-new '@scope/*'` ควรรันใน CI ก่อน `npm ci` ส่วน `--offline` ไม่ต่อเน็ตเลย เช็กได้แค่ install script และบรรทัดที่ไม่ pin เวอร์ชัน อายุเวอร์ชันเช็กได้เฉพาะ npm และ PyPI
+
+`doctor` อ่านอย่างเดียว ไม่แก้ config และไม่ต่อเน็ต บอกวิธีแก้ทุกข้อที่เจอ เช่น Redis/MongoDB/MySQL ที่ฟังทุก interface (โดนยึดบ่อยที่สุด), root login ด้วยรหัสผ่าน, ไม่มี jail `sshd`/`redguard` ทำให้ `--enforce` แบนไม่ได้ ควรรันด้วย `sudo` ไม่งั้นบางข้อเช็กไม่ได้ (แสดงเป็น `skip` และ exit 3)
 
 `web-watch` แบน IP ทันทีตั้งแต่คำขอแรกที่เรียก script ในโฟลเดอร์อัปโหลดแล้วได้คำตอบ 2xx (แปลว่ามี web shell ทำงานอยู่) และแบน IP ที่ยิงคำขอที่ไม่ใช่ไฟล์ asset เกิน 50 ครั้งใน 10 วินาที ซึ่งเป็นพฤติกรรมของเครื่องมือโจมตีอัตโนมัติอย่าง ARTEX ที่มักเปลี่ยน User-Agent หลบ ถ้าเว็บถูก search engine ไล่เก็บข้อมูลเร็ว ให้ใส่ช่วง IP ของ crawler ใน `--allow` หรือเพิ่ม `--burst-threshold`
 

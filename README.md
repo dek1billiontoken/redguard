@@ -23,6 +23,7 @@ reddog finds what is already wrong. redguard stops new problems from getting in,
 | `redguard ssh-watch` | run | repeated failed SSH logins per IP from an auth log | with `--enforce`: bans the IPs through fail2ban |
 | `redguard web-watch` | run | attacks on a website from an nginx/Apache access log: live web shells, SQL injection, XSS, path traversal, command injection, Log4Shell, probes for `.env`/`.git`, scanners, login brute force, 404 floods, machine-speed bursts | with `--enforce`: bans the IPs through fail2ban |
 | `redguard webshell-scan <web root>` | run | web shells on disk: request input run as code or commands, obfuscated eval, reverse shells, scripts in upload directories, PHP hidden in images, `.htaccess` that makes files run as PHP | no, exit 1 when found |
+| `redguard doctor` | run | the host itself: SSH root and password logins, fail2ban and its jails, a default-deny firewall, automatic security updates, databases and admin ports open to the network | no, exit 1 on a HIGH finding; changes nothing |
 | `redguard ban` / `unban` / `bans` | run | ban or lift a ban by hand, list who is banned and why | yes, through fail2ban |
 
 ## Install
@@ -112,6 +113,37 @@ redguard check-ci                    # .github/workflows in this repository
 - HIGH (exit 1): `pull_request_target` or `workflow_run` that checks out the pull request's head, and text an outsider controls (issue and PR titles and bodies, comments, branch names, commit messages) put into `run:` or `script:` through `${{ }}`.
 - Warnings: actions not pinned to a full commit SHA (a moved tag runs someone else's code, as with `tj-actions/changed-files`), no top-level `permissions:`, `curl … | sh`.
 - `--strict` fails on warnings too.
+
+## Run: check the host (`doctor`)
+
+Most break-ins don't need an exploit: a Redis or MongoDB open to the internet, root logging in with a guessable password, a server that hasn't installed a security update in a year. `doctor` checks for those, and for what `--enforce` needs to work, and prints how to fix each:
+
+```bash
+sudo redguard doctor
+# ok     ssh       PermitRootLogin without-password
+# warn   ssh       PasswordAuthentication yes: passwords can be guessed by bots, around the clock
+#                  fix: once your SSH key works, set `PasswordAuthentication no`: ...
+# ok     fail2ban  running, jails: redguard
+# warn   fail2ban  no `sshd` jail: `ssh-watch --enforce` has nowhere to ban SSH attackers
+# warn   firewall  no default-deny firewall: every listening port can be reached
+# warn   updates   security updates are not installed automatically
+# HIGH   ports     6379 (Redis) listens on all interfaces [redis-server]
+#                  fix: bind it to 127.0.0.1 (or a private address) in its config, ...
+# ok     ports     reachable from outside: 22 [sshd], 80 [nginx], 443 [nginx]
+# doctor: 1 HIGH, 4 warn
+```
+
+| Area | HIGH | warn |
+| --- | --- | --- |
+| SSH | `PermitRootLogin yes`, `PermitEmptyPasswords yes` | password logins on (OpenSSH's default), keyboard-interactive through PAM |
+| fail2ban | | not installed or not running, no `sshd` or `redguard` jail |
+| Firewall | | no ufw, firewalld, or nftables/iptables input policy that drops by default |
+| Updates | | no unattended-upgrades (Debian, Ubuntu) or dnf-automatic installing updates (RHEL, Fedora) |
+| Ports | databases, caches, the Docker API, etcd, kubelet, VNC, telnet listening on a non-loopback address | the same behind a default-deny firewall (check no rule allows it; Docker-published ports skip ufw), and FTP, SMB, NFS, rsync, RabbitMQ, Kafka, Kibana, port 9000 |
+
+- Read-only: it reads `/etc`, `/proc` and the output of `sshd -T`, `fail2ban-client status`, `ufw status`, `firewall-cmd --state`, `nft list ruleset`, `iptables -S INPUT` and `systemctl is-enabled`. It makes no network requests.
+- Run it with `sudo`: without root, `sshd -T`, fail2ban and the firewall can't be read. Those checks show as `skip`, and the exit code is 3 (incomplete) unless something HIGH was found.
+- Exit 1 on a HIGH finding, so a timer can alert on a database that becomes exposed; `--strict` also fails on warnings. `--json` for scripts.
 
 ## Run: notice changes and attacks
 
@@ -255,7 +287,7 @@ redguard reads logs, so it acts on an attacker *after* their first requests were
 | In front | a CDN (e.g. Cloudflare) | DDoS, bots, rate limits before traffic reaches you |
 | At the web server | ModSecurity or Coraza with the OWASP Core Rule Set | SQLi, XSS and similar on the first request |
 | Ban engine | redguard `--follow --enforce`, or CrowdSec with its community blocklist | repeat attackers, brute force, scanners |
-| Host | default-deny firewall, key-only SSH, redguard `fim --enforce` | open ports, dropped backdoors |
+| Host | default-deny firewall, key-only SSH, automatic updates (redguard `doctor` checks all three), redguard `fim --enforce` | open ports, guessed passwords, known exploits, dropped backdoors |
 | Data | least-privilege database users, outbound (egress) firewall, MFA | stolen data leaving even after a break-in |
 | Development | redguard `hook`, `check-pkg`, `check-lock`, `check-ci` | the vulnerability, a poisoned package or a hijacked workflow never shipping |
 
@@ -273,6 +305,7 @@ redguard reads logs, so it acts on an attacker *after* their first requests were
 - Look-alike detection compares against a built-in list of popular names; a miss only means no warning.
 - Release age is checked for npm and PyPI only; other ecosystems get the malware and vulnerability checks. `check-lock` doesn't read `go.sum`, Maven, Gradle or NuGet lock files yet.
 - A poisoned release older than `--min-age` that nobody has reported yet passes: the age rule buys time for it to be found, it doesn't inspect code. OSV knows only what has been reported.
+- `doctor` looks for known risks, not for everything: a database on an unusual port isn't named (it shows in the "reachable from outside" list), and it reads only TCP sockets. Automatic updates are checked on Debian/Ubuntu and RHEL/Fedora families.
 - `check-ci` reads workflow YAML line by line, not as a full parser, and only GitHub Actions. It doesn't follow reusable workflows or composite actions into other repositories.
 - File integrity sees changes between two checks, not who made them or when. Keep the baseline where an attacker on the host can't rewrite it.
 - `ssh-watch` reads OpenSSH log lines (`Failed password`, `Failed publickey`, `Invalid user`). It sees only SSH on this host, not attacks on web logins or cloud accounts.

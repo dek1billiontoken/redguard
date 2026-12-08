@@ -3,6 +3,7 @@
 //! through fail2ban or stops processes, with the safeguards in `enforce`.
 
 mod ci;
+mod doctor;
 mod enforce;
 mod fim;
 mod follow;
@@ -80,6 +81,16 @@ enum Cmd {
         /// Repositories or workflow files (default: here).
         #[arg(default_value = ".")]
         paths: Vec<PathBuf>,
+        /// Fail (exit 1) on warnings too, not only HIGH findings.
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Host hardening check, read-only: SSH root and password logins,
+    /// fail2ban jails, firewall, automatic updates, databases and admin
+    /// ports open to the network. Run with sudo for every check.
+    Doctor {
         /// Fail (exit 1) on warnings too, not only HIGH findings.
         #[arg(long)]
         strict: bool,
@@ -285,6 +296,7 @@ fn main() -> ExitCode {
             strict,
             json,
         } => ci::run(&paths, strict, json),
+        Cmd::Doctor { strict, json } => doctor::run(&mut enforce::System, strict, json),
         Cmd::CheckLock {
             paths,
             min_age,
