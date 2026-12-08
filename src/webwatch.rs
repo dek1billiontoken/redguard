@@ -508,17 +508,38 @@ const SECRET_PARAMS: &[&str] = &[
 
 /// A request target safe to print: values of secret-looking query
 /// parameters masked, at most 120 characters.
+/// The query part names a secret, also when its key, `=` or `&` is
+/// percent-encoded (`t%6Fken=…`, `a=1%26token=…`): decoded until it stops
+/// changing, as a reader of the sample would decode it.
+fn secret_param(kv: &str) -> bool {
+    let mut d = kv.to_string();
+    for _ in 0..4 {
+        let next = percent_decode(&d);
+        if next == d {
+            break;
+        }
+        d = next;
+    }
+    d.split('&').any(|part| {
+        let k = part.split('=').next().unwrap_or("").to_lowercase();
+        part.contains('=') && SECRET_PARAMS.iter().any(|s| k.contains(s))
+    })
+}
+
 fn sample(target: &str) -> String {
     let masked = match target.split_once('?') {
         None => target.to_string(),
         Some((path, query)) => {
             let q: Vec<String> = query
                 .split('&')
-                .map(|kv| match kv.split_once('=') {
-                    Some((k, _)) if SECRET_PARAMS.iter().any(|s| k.to_lowercase().contains(s)) => {
+                .map(|kv| {
+                    if !secret_param(kv) {
+                        kv.to_string()
+                    } else if let Some((k, _)) = kv.split_once('=') {
                         format!("{k}=***")
+                    } else {
+                        "***".to_string()
                     }
-                    _ => kv.to_string(),
                 })
                 .collect();
             format!("{path}?{}", q.join("&"))
@@ -687,6 +708,9 @@ pub fn follow(
     jail: &str,
     opts: &enforce::Opts,
 ) -> Result<u8> {
+    if opts.enforce {
+        enforce::preflight(opts)?;
+    }
     let mut w = follow::Window::new(window);
     let mut bursts = follow::Window::new(Duration::from_secs(BURST_SECS));
     let secs = window.as_secs();
@@ -855,6 +879,16 @@ mod tests {
             "/cb?api_key=***&q=1' or 1=1"
         );
         assert!(sample(&"/a".repeat(200)).chars().count() <= 120);
+        // Encoded keys, `=` and `&` don't hide a secret.
+        for t in [
+            "/r?t%6Fken=s3cr3tvalue&x=../",
+            "/r?t%25256Fken=s3cr3tvalue",
+            "/r?token%3Ds3cr3tvalue",
+            "/r?a=1%26password%3Ds3cr3tvalue",
+        ] {
+            assert!(!sample(t).contains("s3cr3t"), "{t} -> {}", sample(t));
+        }
+        assert_eq!(sample("/r?q=1&page=2"), "/r?q=1&page=2");
     }
 
     #[test]

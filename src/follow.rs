@@ -142,7 +142,9 @@ pub fn alert(ip: IpAddr, reason: &str, json: bool, jail: &str, opts: &enforce::O
     }
     if opts.enforce {
         let target = [(ip.to_string(), reason.to_string())];
-        enforce::ban_ips(&target, jail, opts, &mut enforce::System)?;
+        if let Err(e) = enforce::ban_ips(&target, jail, opts, &mut enforce::System) {
+            eprintln!("ERROR     ban of {ip} not done: {e:#}");
+        }
     }
     Ok(())
 }
