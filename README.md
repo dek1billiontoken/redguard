@@ -42,6 +42,13 @@ git commit -m "add config"
 #       fix: Revoke and rotate the credential, ...
 ```
 
+Adopting it in a repository that already has findings: record them once, commit the file, and only new findings block.
+
+```bash
+redguard hook baseline          # writes .redguard/reddog-baseline.json (a reddog report)
+git add .redguard/reddog-baseline.json
+```
+
 - Only the **staged** version of added or modified files is scanned, with reddog's built-in scanners and `--offline`: fast, nothing leaves the machine.
 - The repository's `reddog.toml` applies, so accepted risks (`[[suppress]]` with a reason and expiry) don't block.
 - `--fail-on critical|high|medium|low` (default `high`) in `.git/hooks/pre-commit` changes the bar. `git commit --no-verify` bypasses once.
