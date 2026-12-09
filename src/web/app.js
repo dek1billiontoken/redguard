@@ -67,6 +67,15 @@ const I18N = {
     sessionGone: 'Your session ended: log in again.',
     more: '{n} more not shown',
     checkedAgo: 'checked {ago}',
+    fimTitle: 'File integrity (FIM)',
+    fimClean: 'No changes in {n} recorded file(s).',
+    fimDesc: 'Baseline:',
+    webshellTitle: 'Web shell scan',
+    webshellClean: 'No web shell found.',
+    webshellDesc: 'Roots:',
+    path: 'Path',
+    status: 'Status',
+    reasons: 'Reasons',
   },
   th: {
     loading: 'กำลังโหลด…',
@@ -132,6 +141,15 @@ const I18N = {
     sessionGone: 'หมดเวลาใช้งาน: เข้าสู่ระบบใหม่',
     more: 'มีอีก {n} รายการที่ไม่ได้แสดง',
     checkedAgo: 'ตรวจเมื่อ {ago}',
+    fimTitle: 'ความสมบูรณ์ไฟล์ (FIM)',
+    fimClean: 'ไม่พบการเปลี่ยนแปลงใน {n} ไฟล์ที่บันทึกไว้',
+    fimDesc: 'Baseline:',
+    webshellTitle: 'ตรวจหา Web shell',
+    webshellClean: 'ไม่พบ web shell',
+    webshellDesc: 'โฟลเดอร์:',
+    path: 'เส้นทางไฟล์',
+    status: 'สถานะ',
+    reasons: 'สาเหตุ',
   },
 };
 
@@ -412,6 +430,29 @@ function doctorCard() {
     el('p', { class: 'note' }, el('button', { class: 'btn small', type: 'button', onclick: () => load(true) }, t('rerun'))));
 }
 
+function fimCard() {
+  const f = data.fim;
+  if (!f) return null;
+  if (!f.ok) return card(t('fimTitle'), null, t('fimDesc') + ' ' + f.baseline, el('p', { class: 'error-line' }, t('cantRead') + ': ' + (f.error || '')));
+  const c = f.changes || {};
+  const rows = [];
+  for (const p of c.modified || []) rows.push(el('tr', {}, el('td', {}, el('span', { class: 'badge high' }, 'MODIFIED')), el('td', { class: 'mono' }, p)));
+  for (const p of c.added || []) rows.push(el('tr', {}, el('td', {}, el('span', { class: 'badge high' }, 'ADDED')), el('td', { class: 'mono' }, p)));
+  for (const p of c.removed || []) rows.push(el('tr', {}, el('td', {}, el('span', { class: 'badge warn' }, 'REMOVED')), el('td', { class: 'mono' }, p)));
+  return card(t('fimTitle'), rows.length, t('fimDesc') + ' ' + f.baseline + ' · ' + t('checkedAgo', { ago: ago(f.time) }),
+    rows.length ? table([t('status'), t('path')], rows) : el('p', { class: 'empty' }, t('fimClean', { n: f.recorded })));
+}
+
+function webshellCard() {
+  const w = data.webshell;
+  if (!w) return null;
+  const rows = (w.findings || []).map((f) => el('tr', {},
+    el('td', { class: 'mono' }, f.path),
+    el('td', {}, (f.reasons || []).map((r) => el('span', { class: 'kind' }, r)))));
+  return card(t('webshellTitle'), w.total, t('webshellDesc') + ' ' + (w.roots || []).join(', ') + ' · ' + t('checkedAgo', { ago: ago(w.time) }),
+    rows.length ? table([t('path'), t('reasons')], rows) : el('p', { class: 'empty' }, t('webshellClean')));
+}
+
 function actionsCard() {
   const rows = (data.actions || []).map((a) => el('tr', {},
     el('td', {}, when(a.ts)),
@@ -441,6 +482,7 @@ function render(force) {
         banForm(),
         el('div', { class: 'grid2' }, webCard(), sshCard()),
         el('div', { class: 'grid2' }, bansCard(), doctorCard()),
+        (data.fim || data.webshell) ? el('div', { class: 'grid2' }, fimCard(), webshellCard()) : null,
         actionsCard(),
       ] : el('p', { class: 'loading' }, t('loading'))));
 }

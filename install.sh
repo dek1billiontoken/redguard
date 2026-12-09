@@ -29,6 +29,7 @@ UNINSTALL=0
 ALLOW_IPS=
 ACCESS_LOG=
 AUTH_LOG=
+WEBHOOK_URL=
 ARGS="$*"
 
 usage() {
@@ -41,7 +42,9 @@ Usage: sudo sh install.sh [options]
                       address is added on its own
   --access-log PATH   web server access log (default: the first of nginx,
                       apache2, httpd that exists)
-  --auth-log PATH     SSH auth log (default: /var/log/auth.log or /var/log/secure)
+  --auth-log PATH     SSH auth log (default: /var/log/auth.log or /var/log/secure;
+                      falls back to systemd-journald when neither exists)
+  --webhook URL       HTTP/HTTPS webhook URL (Slack, Discord, JSON) for live alerts
   --with-fail2ban     install fail2ban with apt-get or dnf when it is missing
   --version vX.Y.Z    release to install (default: the latest)
   --from-source       build with cargo instead of downloading a release
@@ -82,6 +85,11 @@ while [ $# -gt 0 ]; do
 	--auth-log)
 		[ $# -ge 2 ] || die "--auth-log needs a path"
 		AUTH_LOG=$2
+		shift
+		;;
+	--webhook)
+		[ $# -ge 2 ] || die "--webhook needs an http(s) URL"
+		WEBHOOK_URL=$2
 		shift
 		;;
 	--with-fail2ban) WITH_FAIL2BAN=1 ;;
@@ -366,6 +374,8 @@ for ip in $me $ALLOW_IPS; do
 done
 enforce=
 [ "$MODE" = enforce ] && enforce=--enforce
+webhook=
+[ -n "$WEBHOOK_URL" ] && webhook="--webhook $WEBHOOK_URL"
 
 if [ "$DRY" = 0 ]; then
 	mkdir -p "$ROOT/etc/redguard"
@@ -380,12 +390,19 @@ $MARK
 ENFORCE=$enforce
 # Never banned, besides loopback: your own addresses, e.g. --allow 198.51.100.0/24
 ALLOW=${allow# }
+# Optional webhook for live alerts, e.g. --webhook https://hooks.example.com/...
+WEBHOOK=$webhook
+# Optional extra flags for the dashboard, e.g. --fim-baseline /etc/redguard/fim.json --web-root /var/www/html
+DASHBOARD_EXTRA=
 ACCESS_LOG=${ACCESS_LOG:-/var/log/nginx/access.log}
 AUTH_LOG=${AUTH_LOG:-/var/log/auth.log}
 EOF
-# On an upgrade: apply --enforce/--report-only and add new --allow entries.
+# On an upgrade: apply --enforce/--report-only, --webhook and add new --allow entries.
 if [ -n "$MODE" ]; then
 	set_var ENFORCE "$enforce"
+fi
+if [ -n "$WEBHOOK_URL" ]; then
+	set_var WEBHOOK "$webhook"
 fi
 cur=$(get_var ALLOW)
 for ip in $me $ALLOW_IPS; do
@@ -416,7 +433,7 @@ After=network.target fail2ban.service nginx.service apache2.service httpd.servic
 
 [Service]
 EnvironmentFile=$ENV_FILE
-ExecStart=$BIN web-watch --log \${ACCESS_LOG} --follow --jail redguard \$ENFORCE \$ALLOW
+ExecStart=$BIN web-watch --log \${ACCESS_LOG} --follow --jail redguard \$ENFORCE \$ALLOW \$WEBHOOK
 Restart=always
 RestartSec=5
 $HARDEN
@@ -428,6 +445,7 @@ EOF
 else
 	say "note   no web server access log found: redguard-web not installed (--access-log PATH)"
 fi
+SSH_JOURNAL=
 if [ -n "$AUTH_LOG" ] && [ -f "$ROOT$AUTH_LOG" ]; then
 	put /etc/systemd/system/redguard-ssh.service 644 <<EOF
 $MARK (settings: $ENV_FILE)
@@ -437,7 +455,26 @@ After=network.target fail2ban.service
 
 [Service]
 EnvironmentFile=$ENV_FILE
-ExecStart=$BIN ssh-watch --log \${AUTH_LOG} --follow --jail redguard \$ENFORCE \$ALLOW
+ExecStart=$BIN ssh-watch --log \${AUTH_LOG} --follow --jail redguard \$ENFORCE \$ALLOW \$WEBHOOK
+Restart=always
+RestartSec=5
+$HARDEN
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	units="$units redguard-ssh"
+elif command -v journalctl >/dev/null 2>&1; then
+	SSH_JOURNAL=--journal
+	put /etc/systemd/system/redguard-ssh.service 644 <<EOF
+$MARK (settings: $ENV_FILE)
+[Unit]
+Description=redguard ssh-watch: SSH password guessing, live (journald)
+After=network.target fail2ban.service
+
+[Service]
+EnvironmentFile=$ENV_FILE
+ExecStart=$BIN ssh-watch --journal --follow --jail redguard \$ENFORCE \$ALLOW \$WEBHOOK
 Restart=always
 RestartSec=5
 $HARDEN
@@ -447,7 +484,7 @@ WantedBy=multi-user.target
 EOF
 	units="$units redguard-ssh"
 else
-	say "note   no SSH auth log found (journald only?): redguard-ssh not installed; fail2ban's sshd jail covers SSH"
+	say "note   no SSH auth log or journalctl found: redguard-ssh not installed; fail2ban's sshd jail covers SSH"
 fi
 put /etc/systemd/system/redguard-dashboard.service 644 <<EOF
 $MARK (settings: $ENV_FILE)
@@ -457,7 +494,7 @@ After=network.target fail2ban.service
 
 [Service]
 EnvironmentFile=$ENV_FILE
-ExecStart=$BIN web --access-log \${ACCESS_LOG} --auth-log \${AUTH_LOG} \$ALLOW
+ExecStart=$BIN web --access-log \${ACCESS_LOG} --auth-log \${AUTH_LOG} $SSH_JOURNAL \$ALLOW \$DASHBOARD_EXTRA
 Restart=on-failure
 RestartSec=5
 $HARDEN

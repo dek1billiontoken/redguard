@@ -18,6 +18,7 @@ use anyhow::Result;
 use serde::Serialize;
 use walkdir::WalkDir;
 
+use crate::notify;
 use crate::webwatch::{DEFAULT_UPLOAD_DIRS, SCRIPT_EXTS, dir_pattern};
 
 /// Read at most this much of a file.
@@ -207,7 +208,15 @@ pub fn scan(roots: &[PathBuf], upload_dirs: &[String]) -> (Vec<Finding>, Vec<Str
     (found, unreadable)
 }
 
-pub fn run(paths: &[PathBuf], upload_dirs: &[String], json: bool) -> Result<u8> {
+pub fn run(
+    paths: &[PathBuf],
+    upload_dirs: &[String],
+    json: bool,
+    webhook: Option<&str>,
+) -> Result<u8> {
+    if let Some(u) = webhook {
+        notify::validate(u)?;
+    }
     let dirs: Vec<String> = if upload_dirs.is_empty() {
         DEFAULT_UPLOAD_DIRS.iter().map(|s| s.to_string()).collect()
     } else {
@@ -233,6 +242,17 @@ pub fn run(paths: &[PathBuf], upload_dirs: &[String], json: bool) -> Result<u8> 
         }
         println!(
             "Then find who requested it: grep the access log for its path, and ban with `redguard ban`."
+        );
+    }
+    for f in &found {
+        notify::send(
+            webhook,
+            "webshell-scan",
+            "critical",
+            &f.path,
+            &f.reasons.join("; "),
+            false,
+            false,
         );
     }
     for u in &unreadable {

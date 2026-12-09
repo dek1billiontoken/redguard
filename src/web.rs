@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::enforce::{self, Runner};
-use crate::{doctor, sshwatch, webwatch};
+use crate::{doctor, fim, sshwatch, webshell, webwatch};
 
 const INDEX: &str = include_str!("web/index.html");
 const LOGIN: &str = include_str!("web/login.html");
@@ -96,6 +96,21 @@ pub struct Config {
     /// always allowed.
     #[arg(long = "allow", value_name = "IP/CIDR")]
     pub allow: Vec<String>,
+    /// Read SSH failures from systemd-journald instead of --auth-log.
+    #[arg(long)]
+    pub journal: bool,
+    /// Upload directory for web-watch / webshell-scan (repeatable).
+    #[arg(long = "upload-dir", value_name = "PATH")]
+    pub upload_dirs: Vec<String>,
+    /// Login path for web-watch (repeatable).
+    #[arg(long = "login-path", value_name = "PATH")]
+    pub login_paths: Vec<String>,
+    /// Optional FIM baseline file to check and display in the dashboard.
+    #[arg(long, value_name = "PATH")]
+    pub fim_baseline: Option<PathBuf>,
+    /// Optional web root(s) to scan for web shells and display in the dashboard (repeatable).
+    #[arg(long = "web-root", value_name = "PATH")]
+    pub web_roots: Vec<PathBuf>,
     /// Show only: no ban or unban.
     #[arg(long)]
     pub read_only: bool,
@@ -215,6 +230,8 @@ pub struct State<'a> {
     sessions: HashMap<String, Session>,
     overview: Option<(Instant, Value)>,
     doctor: Option<(Instant, Value)>,
+    fim: Option<(Instant, Value)>,
+    webshell: Option<(Instant, Value)>,
     /// Failed logins in the last minute, per client (see `client`), so one
     /// client's guessing never locks the others out.
     failed_logins: HashMap<IpAddr, Vec<Instant>>,
@@ -287,6 +304,8 @@ impl<'a> State<'a> {
             sessions: HashMap::new(),
             overview: None,
             doctor: None,
+            fim: None,
+            webshell: None,
             failed_logins: HashMap::new(),
             runner,
             root,
@@ -621,6 +640,69 @@ impl<'a> State<'a> {
         v
     }
 
+    fn fim_status(&mut self, refresh: bool) -> Option<Value> {
+        let baseline = self.cfg.fim_baseline.clone()?;
+        if !refresh
+            && let Some((t, v)) = &self.fim
+            && t.elapsed() < DOCTOR_TTL
+        {
+            return Some(v.clone());
+        }
+        let v = match fim::inspect_baseline(&baseline) {
+            Ok((recorded, changes)) => json!({
+                "baseline": baseline,
+                "ok": true,
+                "recorded": recorded,
+                "clean": changes.is_empty(),
+                "changes": changes,
+                "time": unix_now(),
+            }),
+            Err(e) => json!({
+                "baseline": baseline,
+                "ok": false,
+                "error": format!("{e:#}"),
+                "time": unix_now(),
+            }),
+        };
+        self.fim = Some((Instant::now(), v.clone()));
+        Some(v)
+    }
+
+    fn webshell_status(&mut self, refresh: bool) -> Option<Value> {
+        if self.cfg.web_roots.is_empty() {
+            return None;
+        }
+        if !refresh
+            && let Some((t, v)) = &self.webshell
+            && t.elapsed() < DOCTOR_TTL
+        {
+            return Some(v.clone());
+        }
+        let dirs: Vec<String> = if self.cfg.upload_dirs.is_empty() {
+            webwatch::DEFAULT_UPLOAD_DIRS
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            self.cfg
+                .upload_dirs
+                .iter()
+                .map(|d| webwatch::dir_pattern(d))
+                .collect()
+        };
+        let (found, unreadable) = webshell::scan(&self.cfg.web_roots, &dirs);
+        let v = json!({
+            "roots": self.cfg.web_roots,
+            "ok": true,
+            "total": found.len(),
+            "findings": found.iter().take(100).collect::<Vec<_>>(),
+            "unreadable": unreadable.len(),
+            "time": unix_now(),
+        });
+        self.webshell = Some((Instant::now(), v.clone()));
+        Some(v)
+    }
+
     fn overview(&mut self, refresh: bool) -> Value {
         if !refresh
             && let Some((t, v)) = &self.overview
@@ -640,7 +722,10 @@ impl<'a> State<'a> {
         }
         let web = match read_tail(&self.cfg.access_log, LOG_TAIL) {
             Ok(text) => {
-                let rules = webwatch::Rules::new(Vec::new(), Vec::new());
+                let rules = webwatch::Rules::new(
+                    self.cfg.login_paths.clone(),
+                    self.cfg.upload_dirs.clone(),
+                );
                 let found = webwatch::offenders(&text, WEB_T, &rules);
                 let list: Vec<Value> = found
                     .iter()
@@ -655,16 +740,33 @@ impl<'a> State<'a> {
             }
             Err(e) => json!({"log": self.cfg.access_log, "ok": false, "error": format!("{e:#}")}),
         };
-        let ssh = match read_tail(&self.cfg.auth_log, LOG_TAIL) {
-            Ok(text) => {
-                let found = sshwatch::offenders(&text, SSH_THRESHOLD);
-                json!({
-                    "log": self.cfg.auth_log, "ok": true, "total": found.len(),
-                    "offenders": found.iter().take(100).collect::<Vec<_>>(),
-                })
+        let ssh = if self.cfg.journal {
+            match sshwatch::read_journal() {
+                Ok(text) => {
+                    let found = sshwatch::offenders(&text, SSH_THRESHOLD);
+                    json!({
+                        "log": "journald (ssh/sshd)", "ok": true, "total": found.len(),
+                        "offenders": found.iter().take(100).collect::<Vec<_>>(),
+                    })
+                }
+                Err(e) => {
+                    json!({"log": "journald (ssh/sshd)", "ok": false, "error": format!("{e:#}")})
+                }
             }
-            Err(e) => json!({"log": self.cfg.auth_log, "ok": false, "error": format!("{e:#}")}),
+        } else {
+            match read_tail(&self.cfg.auth_log, LOG_TAIL) {
+                Ok(text) => {
+                    let found = sshwatch::offenders(&text, SSH_THRESHOLD);
+                    json!({
+                        "log": self.cfg.auth_log, "ok": true, "total": found.len(),
+                        "offenders": found.iter().take(100).collect::<Vec<_>>(),
+                    })
+                }
+                Err(e) => json!({"log": self.cfg.auth_log, "ok": false, "error": format!("{e:#}")}),
+            }
         };
+        let fim = self.fim_status(refresh);
+        let webshell = self.webshell_status(refresh);
         let v = json!({
             "host": hostname(),
             "time": unix_now(),
@@ -673,6 +775,8 @@ impl<'a> State<'a> {
             "jails": jails,
             "web": web,
             "ssh": ssh,
+            "fim": fim,
+            "webshell": webshell,
             "actions": recent_actions(&self.cfg.audit_log, 50),
         });
         self.overview = Some((Instant::now(), v.clone()));
@@ -914,6 +1018,11 @@ mod tests {
             jails: vec!["redguard".into(), "sshd".into()],
             audit_log: dir.join("audit.jsonl"),
             allow: vec!["192.0.2.0/24".into()],
+            journal: false,
+            upload_dirs: vec![],
+            login_paths: vec![],
+            fim_baseline: None,
+            web_roots: vec![],
             read_only: false,
         }
     }
@@ -1196,6 +1305,42 @@ mod tests {
             jail_error("x", "running fail2ban-client: No such file or directory"),
             "fail2ban is not installed"
         );
+    }
+
+    #[test]
+    fn overview_includes_fim_and_webshell_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("www");
+        fs::create_dir(&watched).unwrap();
+        fs::write(watched.join("index.php"), "<?php echo 'hi'; ?>").unwrap();
+        let baseline = dir.path().join("fim.json");
+        fim::init(&baseline, std::slice::from_ref(&watched)).unwrap();
+        // Modify a file and drop a web shell after baseline.
+        fs::write(watched.join("index.php"), "<?php echo 'changed'; ?>").unwrap();
+        fs::write(watched.join("shell.php"), "<?php eval($_POST['x']); ?>").unwrap();
+
+        let mut c = cfg(dir.path());
+        c.fim_baseline = Some(baseline);
+        c.web_roots = vec![watched];
+        let mut r = Fake {
+            ran: vec![],
+            banned: vec![],
+        };
+        let mut s = State::new(c, TOKEN.into(), &mut r, dir.path().to_path_buf());
+        let (cookie, _csrf) = login(&mut s);
+
+        let ov = s.handle(&req("GET", "/api/overview", &[("cookie", &cookie)], ""));
+        assert_eq!(ov.status, 200);
+        let body: Value = serde_json::from_slice(&ov.body).unwrap();
+        assert_eq!(body["fim"]["ok"], true);
+        assert_eq!(body["fim"]["clean"], false);
+        assert_eq!(
+            body["fim"]["changes"]["modified"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(body["fim"]["changes"]["added"].as_array().unwrap().len(), 1);
+        assert_eq!(body["webshell"]["ok"], true);
+        assert_eq!(body["webshell"]["total"], 1);
     }
 
     #[test]
