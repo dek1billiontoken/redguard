@@ -14,6 +14,7 @@ mod lockfile;
 mod notify;
 mod pkg;
 mod procwatch;
+mod proxy;
 mod self_check;
 mod sshwatch;
 mod supply;
@@ -243,6 +244,34 @@ enum Cmd {
         webhook: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Inline HTTP reverse-proxy WAF: inspect and block attacks on the first request before forwarding.
+    Proxy {
+        /// Local address to listen on (e.g. 127.0.0.1:8080).
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: String,
+        /// Upstream application base URL (e.g. http://127.0.0.1:3000).
+        #[arg(long, value_name = "URL")]
+        upstream: String,
+        /// Strip leaky upstream headers (Server, X-Powered-By, X-Debug-Build).
+        #[arg(long)]
+        strip_headers: bool,
+        /// Decoy/honeypot path that triggers an immediate block/alert on first hit (repeatable).
+        #[arg(long = "honeypot-path", value_name = "PATH")]
+        honeypot_paths: Vec<String>,
+        /// Enable built-in AI-agent decoy/honey-prompt paths.
+        #[arg(long)]
+        honey_prompts: bool,
+        /// Upload directories to guard against web shells (repeatable).
+        #[arg(long = "upload-dir", value_name = "PATH")]
+        upload_dirs: Vec<String>,
+        /// Optional HTTP/HTTPS webhook URL for alerts.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        enforce: enforce::Opts,
     },
     /// Verify redguard's own binary integrity (SHA-256) and file permissions.
     SelfCheck {
@@ -551,6 +580,29 @@ fn main() -> ExitCode {
             webhook,
             json,
         } => webshell::run(&paths, &upload_dirs, json, webhook.as_deref()),
+        Cmd::Proxy {
+            listen,
+            upstream,
+            strip_headers,
+            honeypot_paths,
+            honey_prompts,
+            upload_dirs,
+            webhook,
+            json,
+            enforce,
+        } => {
+            let rules =
+                webwatch::Rules::with_deception(vec![], upload_dirs, honeypot_paths, honey_prompts);
+            let cfg = proxy::Config {
+                listen,
+                upstream,
+                strip_headers,
+                json,
+                webhook,
+                enforce,
+            };
+            proxy::serve(cfg, rules)
+        }
         Cmd::SelfCheck {
             configs,
             expect_sha256,

@@ -87,6 +87,7 @@ redguard self-check --expect-sha256 <SHA256_HEX>
 | `redguard check-pkg <eco> <name>` | พัฒนา | เช็กมัลแวร์ (OSV), ชื่อเลียนแบบ, CVE และอายุเวอร์ชัน (`--min-age`) | exit `1` เมื่อพบมัลแวร์ ชื่อเลียนแบบ หรือเวอร์ชันใหม่เกินไป |
 | `redguard check-lock [paths]` | พัฒนา / CI | ตรวจทุกเวอร์ชันใน lock files และแพ็กเกจที่มี install script | exit `1` เมื่อผิดนโยบาย |
 | `redguard check-ci [paths]` | พัฒนา / CI | ตรวจ GitHub Actions ที่เสี่ยง (`pull_request_target`, script injection, ไม่ pin SHA) | exit `1` เมื่อพบระดับ HIGH (`--strict` รวม warning) |
+| `redguard proxy` | รันจริง | Inline HTTP Reverse-Proxy WAF: ตรวจ URL, Header และ Body (SQLi, XSS, LFI, Command Injection, XXE, Webshell upload, `--honey-prompts`) **ก่อนส่งเข้าแอป** พร้อมตัด header ที่รั่วไหล (`--strip-headers`) | `--enforce`: บล็อกตั้งแต่**คำขอแรก**ด้วย `403 Forbidden` |
 | `redguard web-watch` | รันจริง | จับ Web Shell (`.php`, `.jsp`, `.asp`, `.sh`, `.py`, `.rb`), `--honeypot-path`, `--honey-prompts`, SQLi, XSS, LFI, Command Injection/SSTI, API recon, AI agent และ burst (รองรับ Nginx/Apache และ AST log) | `--enforce`: แบน IP ผ่าน fail2ban |
 | `redguard ssh-watch` | รันจริง | จับการเดารหัส SSH จาก auth log หรือ `systemd-journald` (`--journal`) | `--enforce`: แบน IP ผ่าน fail2ban |
 | `redguard proc-watch` | รันจริง | เฝ้า `/proc` จับ web/app server ที่แตก shell หรือ downloader | `--enforce`: แช่แข็ง (`SIGSTOP`) หรือ `SIGKILL` |

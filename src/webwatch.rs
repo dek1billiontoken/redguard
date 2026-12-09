@@ -80,7 +80,11 @@ fn parse_ts(line: &str) -> Option<i64> {
 
 /// One access-log line in common/combined format.
 pub fn parse_line(line: &str) -> Option<Req> {
-    let Some(ip) = line.split_whitespace().next().and_then(|t| t.parse::<IpAddr>().ok()) else {
+    let Some(ip) = line
+        .split_whitespace()
+        .next()
+        .and_then(|t| t.parse::<IpAddr>().ok())
+    else {
         return parse_ast_line(line);
     };
     let q1 = line.find('"')?;
@@ -534,7 +538,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Kind::Webshell => "webshell",
             Kind::Honeypot => "honeypot",

@@ -89,9 +89,7 @@ pub fn build_report(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     let expected_sha256_match = expected_norm.as_ref().map(|exp| exe.sha256 == *exp);
-    let ok = exe.ok
-        && configs.iter().all(|c| c.ok)
-        && expected_sha256_match.unwrap_or(true);
+    let ok = exe.ok && configs.iter().all(|c| c.ok) && expected_sha256_match.unwrap_or(true);
     Ok(SelfReport {
         exe,
         configs,
@@ -107,7 +105,10 @@ pub fn run(config_paths: &[PathBuf], expect_sha256: Option<&str>, json: bool) ->
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("exe      {} (sha256: {})", report.exe.path, report.exe.sha256);
+        println!(
+            "exe      {} (sha256: {})",
+            report.exe.path, report.exe.sha256
+        );
         println!(
             "perms    {:04o} (world_writable={}, group_writable={})",
             report.exe.mode, report.exe.world_writable, report.exe.group_writable
