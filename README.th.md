@@ -9,103 +9,141 @@
 </p>
 
 <p align="center">
-  กันช่องโหว่ไม่ให้เข้ามาตอนพัฒนา และแจ้งเตือนเมื่อเครื่องที่รันอยู่ดูเหมือนถูกโจมตี<br>
-  ตัวป้องกันคู่กับ <a href="https://github.com/dek1billiontoken/reddog">reddog</a> ที่เป็นตัวค้นหาช่องโหว่
+  <b>ตัวป้องกันความปลอดภัยภาษา Rust สำหรับทั้งช่วงพัฒนาและรันไทม์</b><br>
+  กันช่องโหว่ไม่ให้หลุดเข้าโค้ดตั้งแต่ก่อน commit และหยุดการโจมตีจริงได้แบบเรียลไทม์<br>
+  ใช้งานคู่กับ <a href="https://github.com/dek1billiontoken/reddog">reddog</a> (ตัวสแกนช่องโหว่) และ <a href="https://github.com/dek1billiontoken/ast">ast</a> (สนามทดสอบ)
+</p>
+
+<p align="center">
+  <a href="#เริ่มต้นใช้งานด่วน">เริ่มต้นใช้งาน</a> ·
+  <a href="#ตารางคำสั่งทั้งหมด">คำสั่งทั้งหมด</a> ·
+  <a href="#ระบบป้องกันตัวเอง-5-ชั้น-self-protection">ป้องกันตัวเอง 5 ชั้น</a> ·
+  <a href="#การติดตั้ง">ติดตั้ง</a> ·
+  <a href="#หน้าเว็บ-dashboard">Dashboard</a>
 </p>
 
 ---
 
-reddog หาสิ่งที่ผิดอยู่แล้ว ส่วน redguard กันของใหม่ไม่ให้หลุดเข้ามา และบอกเมื่อมีสัญญาณการโจมตี ส่วนที่ทำงานบนเครื่องจริง **แจ้งเตือนเป็นค่าเริ่มต้น** ถ้าใส่ `--enforce` จะลงมือเอง: `ssh-watch` และ `web-watch` แบน IP ผ่าน fail2ban และ `fim check` หยุด process ที่รันไฟล์ที่ถูกเพิ่มหรือแก้ ถ้าใส่ `--follow` จะเฝ้า log แบบ real-time และแบนได้ภายในไม่ถึงวินาที redguard ไม่แก้หรือลบไฟล์
+## ทำไมต้องใช้ redguard
 
-| คำสั่ง | ช่วง | ทำอะไร | บล็อกไหม |
-| --- | --- | --- | --- |
-| `redguard hook install` | พัฒนา | ติดตั้ง pre-commit hook สแกนเฉพาะไฟล์ที่ stage ด้วย reddog แบบ offline | บล็อก commit ที่เพิ่ม secret หรือช่องโหว่ระดับสูง |
-| `redguard check-pkg <eco> <ชื่อ>` | พัฒนา | ก่อนติดตั้งแพ็กเกจ เช็กมัลแวร์ (OSV) ชื่อเลียนแบบแพ็กเกจดัง CVE และเวอร์ชันที่เพิ่งออกไม่ถึง 3 วัน | exit 1 เมื่อเป็นมัลแวร์ ชื่อเลียนแบบ หรือเวอร์ชันใหม่เกินไป |
-| `redguard check-lock` | พัฒนา, CI | ทุกเวอร์ชันใน lock file: มัลแวร์ CVE เวอร์ชันที่ออกไม่ถึง 3 วัน (npm, PyPI) และแพ็กเกจที่รัน script ตอนติดตั้ง | exit 1 เมื่อเจอมัลแวร์หรือเวอร์ชันใหม่เกินไป |
-| `redguard check-ci` | พัฒนา, CI | workflow ของ GitHub Actions ที่เสี่ยง: `pull_request_target` ที่รันโค้ดจาก PR, script injection จากชื่อ issue/PR, action ที่ไม่ pin SHA, ไม่มี `permissions:` | exit 1 เมื่อเจอระดับ HIGH (`--strict`: เตือนก็ fail) |
-| `redguard fim init` / `fim check` / `fim watch` | รันจริง | จด hash ของไฟล์สำคัญ แล้วตรวจว่ามีอะไรถูกแก้ เพิ่ม หรือลบ (ตรวจรายครั้งหรือเฝ้าต่อเนื่องด้วย `watch`) | ใส่ `--enforce`: หยุด (หรือ kill) process ที่รันไฟล์ที่ถูกเพิ่ม/แก้ |
-| `redguard proc-watch` | รันจริง | เฝ้า `/proc` จับ web/app server ที่แตก child process รัน `sh`, `bash`, `curl`, `wget`, `nc` หรือ interpreter | ใส่ `--enforce`: แช่แข็ง (`SIGSTOP`) หรือ kill child PID ทันที |
-| `redguard ssh-watch` | รันจริง | นับการ login SSH ล้มเหลวต่อ IP จาก auth log | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
-| `redguard web-watch` | รันจริง | จับการโจมตีหน้าเว็บจาก access log: web shell, path ลวง (`--honeypot-path`), SQLi, XSS, traversal, injection, Log4Shell, การหา `.env`/`.git`/API docs, เครื่องมือสแกน/AI agent, login brute force, 401/403 และ 404 ถี่ผิดปกติ, burst ความเร็วเครื่องจักร (`--strict-ai`) | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
-| `redguard webshell-scan <web root>` | รันจริง | หา web shell บนดิสก์: โค้ดที่รัน input จาก request, eval ที่ซ่อนโค้ด, reverse shell, script ในโฟลเดอร์อัปโหลด, PHP ที่ซ่อนในไฟล์รูป, `.htaccess` ที่ทำให้ไฟล์อื่นรันเป็น PHP | ไม่ แจ้งด้วย exit 1 |
-| `redguard ban` / `unban` / `bans` | รันจริง | แบนเอง ปลดแบน และดูรายการที่แบนอยู่พร้อมเหตุผล | ใช่ ผ่าน fail2ban |
-| `redguard doctor` | รันจริง | ตรวจความปลอดภัยของเครื่อง: SSH ที่ให้ root หรือรหัสผ่าน login ได้, fail2ban และ jail, firewall ที่บล็อกเป็นค่าเริ่มต้น, อัปเดตความปลอดภัยอัตโนมัติ, ฐานข้อมูลหรือพอร์ตผู้ดูแลที่เปิดออกเน็ต | ไม่แก้อะไร exit 1 เมื่อเจอระดับ HIGH |
-| `redguard web` | รันจริง | หน้าเว็บ dashboard: ใครถูกแบนและเพราะอะไร, ผู้โจมตีเว็บและ SSH ตอนนี้, ผลตรวจเครื่อง, ทุก action ที่ทำไป กดแบน/ปลดแบนได้ทันที มีภาษาไทย | ใช่ ผ่าน fail2ban ด้วยตัวกันพลาดชุดเดียวกัน |
+`reddog` ทำหน้าที่ค้นหาช่องโหว่ที่มีอยู่แล้วในโค้ดและเครื่องเซิร์ฟเวอร์ ส่วน **`redguard`** ทำหน้าที่กันช่องโหว่ใหม่ไม่ให้หลุดเข้ามาตอนพัฒนา และเฝ้าระวัง/สกัดกั้นการโจมตีเมื่อระบบขึ้นรันจริง
 
-## ติดตั้ง
+- **แจ้งเตือนเป็นค่าเริ่มต้น (Report-only by default):** ไม่แก้ ไม่ลบไฟล์ และไม่แบนใครอัตโนมัติจนกว่าจะเปิด `--enforce`
+- **ตอบสนองแบบเรียลไทม์ (`--follow`):** เฝ้า Access Log, `systemd-journald`, `/proc` และ File Integrity ต่อเนื่องและตอบสนองภายในไม่ถึงวินาที
+- **พร้อมรับมือ AI Attack Agent:** มีโหมด `--strict-ai`, กับดักล่อ `--honey-prompts` และ `proc-watch` สำหรับแช่แข็งโปรเซส RCE ทันที
+- **ออกแบบให้แฮกเกอร์ปิดตายาก:** เขียนด้วย Safe Rust 100% (`#![forbid(unsafe_code)]`), มี `self-check` ตรวจไบนารีตัวเอง, จำกัดเพดาน RAM/CPU และสำรอง Audit Log ลง `journald` เมื่อ Webhook ถูกตัด
 
-บนเซิร์ฟเวอร์ (Linux, x86_64 หรือ aarch64) ตัวติดตั้งจะวางไฟล์ไว้ที่ `/usr/local/bin` เพิ่ม jail `redguard` ให้ fail2ban และเปิด service สามตัว: `redguard-web` (เฝ้า access log สด ๆ) `redguard-ssh` (เฝ้า auth log สด ๆ) และ `redguard-dashboard` (หน้าเว็บที่ `127.0.0.1:8765`)
+---
 
+## เริ่มต้นใช้งานด่วน
+
+### 1. กันช่องโหว่ตอนพัฒนา & CI
 ```bash
-curl -fsSLO https://github.com/dek1billiontoken/redguard/releases/latest/download/install.sh
-less install.sh                 # อ่านก่อนรันด้วย root
-sudo sh install.sh              # รายงานอย่างเดียว ดู alert ได้ที่ journalctl -u redguard-web -u redguard-ssh
-sudo sh install.sh --enforce    # แบนผู้โจมตีผ่าน fail2ban
+# ติดตั้ง git pre-commit hook สแกนเฉพาะไฟล์ที่ stage ด้วย reddog แบบ offline
+redguard hook install
+
+# ตรวจแพ็กเกจก่อนติดตั้ง (มัลแวร์ OSV, ชื่อเลียนแบบ, CVE, เวอร์ชันใหม่อายุน้อยกว่า 3 วัน)
+redguard check-pkg npm express
+redguard check-pkg PyPI requests --min-age 7d
+
+# ตรวจทุกแพ็กเกจใน lock files และตรวจ GitHub Actions workflows
+redguard check-lock .
+redguard check-ci .github/workflows --strict
 ```
 
-- โหลด binary ของ release ล่าสุดตาม CPU แล้วเทียบกับ `SHA256SUMS` ของ release ถ้าไม่ตรงจะไม่ติดตั้ง (`--from-source` คอมไพล์ด้วย cargo แทน, `--version vX.Y.Z` เลือก release)
-- IP ที่คุณ SSH เข้ามาตอนติดตั้งจะอยู่ในรายชื่อห้ามแบนเสมอ พร้อมทุก `--allow IP/CIDR` ที่ใส่ (service ของ systemd มองไม่เห็น SSH session ของคุณ จึงต้องบันทึกไว้ตรงนี้ กันแบนตัวเอง)
-- ค่าตั้งอยู่ที่ `/etc/redguard/redguard.env` (รวมถึง `WEBHOOK` และ `DASHBOARD_EXTRA`) รันตัวติดตั้งซ้ำเพื่ออัปเกรด ค่าเดิมยังอยู่ เปลี่ยนเฉพาะที่สั่ง (`--enforce`, `--report-only`, `--webhook URL`, `--allow` เพิ่ม)
-- ไฟล์ที่ตัวติดตั้งไม่ได้เขียนเองจะไม่ถูกแตะ `--dry-run` ดูว่าจะเปลี่ยนอะไร `--uninstall` ถอนออก (เก็บ audit log และ token ของ dashboard ไว้) `--with-fail2ban` ติดตั้ง fail2ban ให้ถ้ายังไม่มี และถ้าเครื่องไม่มี `/var/log/auth.log` จะสลับไปใช้ `--journal` (`systemd-journald`) ให้อัตโนมัติ
+### 2. เฝ้าระวังและหยุดการโจมตีตอนรันจริง
+```bash
+# เฝ้า web access log สด ๆ พร้อมกับดักล่อ AI agent และโหมด strict-ai
+sudo redguard web-watch \
+  --log /var/log/nginx/access.log \
+  --follow --honey-prompts --strict-ai \
+  --enforce --webhook https://hooks.example.com/alerts
 
-บนเครื่องนักพัฒนา หรือที่อื่นที่มี Rust:
+# เฝ้า SSH brute force โดยตรงจาก systemd-journald
+sudo redguard ssh-watch --journal --follow --enforce
 
+# แช่แข็ง (SIGSTOP) child process ต้องสงสัย (sh, bash, curl, nc, python) ที่แตกจากเว็บเซิร์ฟเวอร์
+sudo redguard proc-watch --follow --enforce
+
+# สร้าง baseline และเฝ้าความถูกต้องของไฟล์สำคัญ (FIM)
+sudo redguard fim init --baseline /etc/redguard/fim.json /var/www /usr/local/bin
+sudo redguard fim watch --baseline /etc/redguard/fim.json --enforce
+```
+
+### 3. ตรวจความถูกต้องของตัวโปรแกรมเอง (Self-FIM)
+```bash
+# ตรวจ SHA-256 และสิทธิ์ไฟล์ของไบนารี redguard และไฟล์ตั้งค่า
+redguard self-check --config /etc/redguard/redguard.env --json
+redguard self-check --expect-sha256 <SHA256_HEX>
+```
+
+---
+
+## ตารางคำสั่งทั้งหมด
+
+| คำสั่ง | ช่วงเวลา | หน้าที่ | การบล็อก / Exit Code |
+| --- | --- | --- | --- |
+| `redguard hook install\|run\|baseline` | พัฒนา | Pre-commit hook สแกนไฟล์ที่ stage ด้วย `reddog` แบบ offline | บล็อก commit เมื่อพบ secret หรือช่องโหว่ระดับ HIGH+ |
+| `redguard check-pkg <eco> <name>` | พัฒนา | เช็กมัลแวร์ (OSV), ชื่อเลียนแบบ, CVE และอายุเวอร์ชัน (`--min-age`) | exit `1` เมื่อพบมัลแวร์ ชื่อเลียนแบบ หรือเวอร์ชันใหม่เกินไป |
+| `redguard check-lock [paths]` | พัฒนา / CI | ตรวจทุกเวอร์ชันใน lock files และแพ็กเกจที่มี install script | exit `1` เมื่อผิดนโยบาย |
+| `redguard check-ci [paths]` | พัฒนา / CI | ตรวจ GitHub Actions ที่เสี่ยง (`pull_request_target`, script injection, ไม่ pin SHA) | exit `1` เมื่อพบระดับ HIGH (`--strict` รวม warning) |
+| `redguard web-watch` | รันจริง | จับ Web Shell (`.php`, `.jsp`, `.asp`, `.sh`, `.py`, `.rb`), `--honeypot-path`, `--honey-prompts`, SQLi, XSS, LFI, Command Injection/SSTI, API recon, AI agent และ burst (รองรับ Nginx/Apache และ AST log) | `--enforce`: แบน IP ผ่าน fail2ban |
+| `redguard ssh-watch` | รันจริง | จับการเดารหัส SSH จาก auth log หรือ `systemd-journald` (`--journal`) | `--enforce`: แบน IP ผ่าน fail2ban |
+| `redguard proc-watch` | รันจริง | เฝ้า `/proc` จับ web/app server ที่แตก shell หรือ downloader | `--enforce`: แช่แข็ง (`SIGSTOP`) หรือ `SIGKILL` |
+| `redguard fim init\|check\|watch` | รันจริง | ตรวจ SHA-256, ขนาด และ mode ของไฟล์สำคัญแบบครั้งเดียวหรือเฝ้าต่อเนื่อง | `--enforce`: หยุดโปรเซสที่รันไฟล์ถูกเพิ่ม/แก้ไข |
+| `redguard webshell-scan <root>` | รันจริง | สแกนหา web shell บนดิสก์, obfuscated eval, reverse shell และ PHP ในไฟล์รูป | exit `1` เมื่อพบ |
+| `redguard self-check` | รันจริง | Self-FIM: ตรวจ SHA-256 และสิทธิ์ของไบนารี `redguard` และไฟล์ config | exit `2` หากค่าแฮชไม่ตรงหรือสิทธิ์ไม่ปลอดภัย |
+| `redguard doctor` | รันจริง | ตรวจความแข็งแกร่งของโฮสต์แบบ read-only (SSH, fail2ban, firewall, DB ports) | exit `1` เมื่อพบความเสี่ยงระดับ HIGH |
+| `redguard web` | รันจริง | Dashboard บน `127.0.0.1:8765` (ล็อกอินด้วย token, รองรับไทย/อังกฤษ) | กดแบน/ปลดแบนผ่าน fail2ban ได้ทันที |
+| `redguard ban\|unban\|bans` | รันจริง | แบน ปลดแบน และดูรายการ IP ที่ถูกแบนพร้อมเหตุผล | ทำงานผ่าน fail2ban |
+
+---
+
+## ระบบป้องกันตัวเอง 5 ชั้น (Self-Protection)
+
+1. **Anti-Tamper & Process Isolation:** `install.sh` ตั้งค่า systemd hardening ครบชุด (`NoNewPrivileges`, `ProtectSystem=full`, `LimitCORE=0`, `LockPersonality`, `RestrictSUIDSGID`, `ProtectKernel*`) พร้อมแฟล็ก `--immutable` สำหรับล็อกไบนารีด้วย `chattr +i` และ `proc-watch` ใช้ `SIGSTOP` เพื่อเก็บหน่วยความจำไว้สืบสวน
+2. **Binary & Config Integrity (Self-FIM):** ตัวติดตั้งตรวจ `SHA256SUMS` ก่อนวางไฟล์, มีคำสั่ง `redguard self-check` และโหมด `web-watch --follow` จะเช็ก SHA-256 ของ `/proc/self/exe` ซ้ำทุก 60 วินาที
+3. **Tamper-Resistant Telemetry:** ดึง SSH log ตรงจาก `systemd-journald` และระบบ `--webhook` มี Bounded Retry พร้อมพ่น `AUDIT` JSON ลง `stderr` เพื่อให้ `journald` เก็บหลักฐานต่อได้แม้เน็ตขาออกถูกตัด
+4. **Code & Supply-Chain Hardening:** บังคับ `#![forbid(unsafe_code)]` ทั้งโปรเจกต์ ใช้ไลบรารีน้อยที่สุด และมี `deny.toml` (`cargo-deny`) กัน supply-chain แปลกปลอม
+5. **Anti-Bypass, Resource Cap & Deception:** แปลง URL/Path ให้เป็นมาตรฐานก่อนตรวจ, จำกัดขนาด chunk (`1 MiB`), buffer (`256 KiB`) และความยาวบรรทัด (`16 KiB`) ร่วมกับ `MemoryMax=256M` / `CPUQuota=50%` ใน systemd พร้อม `--honey-prompts` วางกับดักล่อ AI Attack Agent
+
+---
+
+## การติดตั้ง
+
+### เซิร์ฟเวอร์ Linux (ไบนารี + fail2ban jail + systemd services)
+```bash
+curl -fsSLO https://github.com/dek1billiontoken/redguard/releases/latest/download/install.sh
+less install.sh
+sudo sh install.sh                         # โหมดแจ้งเตือนอย่างเดียว (ค่าเริ่มต้น)
+sudo sh install.sh --enforce --immutable   # เปิดแบนผ่าน fail2ban + ล็อกไบนารี chattr +i
+```
+
+- บันทึก IP ที่คุณ SSH เข้ามาลงรายชื่อห้ามแบนอัตโนมัติ (กันแบนตัวเอง)
+- เก็บค่าตั้งไว้ที่ `/etc/redguard/redguard.env` (`chmod 600`) และติดตั้ง unit `redguard-web`, `redguard-ssh`, `redguard-dashboard`
+- รองรับ `--from-source`, `--version vX.Y.Z`, `--webhook URL`, `--with-fail2ban`, `--dry-run` และ `--uninstall`
+
+### คอมไพล์จากซอร์สโค้ด
 ```bash
 cargo install --git https://github.com/dek1billiontoken/redguard --locked
 ```
 
-pre-commit hook ตรวจไฟล์ที่ stage แบบ offline ในตัว (`check-ci` สำหรับ GitHub Actions workflow และเตือน lockfile ที่มี install script/ไม่ pin เวอร์ชัน) และเรียก [reddog](https://github.com/dek1billiontoken/reddog) สำหรับสแกนโค้ด/secret ถ้าเครื่องไม่มี `reddog` จะเตือนและข้ามส่วนของ reddog (ใส่ `--strict` เพื่อบล็อกแทน) แต่ถ้า workflow มีความเสี่ยง HIGH จะยังบล็อกทันที
+---
 
-## ตัวอย่าง
+## หน้าเว็บ Dashboard
 
 ```bash
-redguard hook install                      # ใน repo ของคุณ
-redguard hook baseline                     # repo เดิมที่มีปัญหาอยู่แล้ว: บันทึกไว้ ให้บล็อกเฉพาะของใหม่ (commit ไฟล์ .redguard/reddog-baseline.json)
-redguard check-pkg pip reqeusts            # BLOCK: เลียนแบบ "requests"
-redguard check-lock                        # ทุกเวอร์ชันใน lock file ของโปรเจกต์
-redguard check-ci                          # workflow ใน .github/workflows
-sudo redguard doctor                       # ตรวจเครื่อง: SSH, fail2ban, firewall, อัปเดต, พอร์ตที่เปิด
-sudo redguard fim init --baseline /var/lib/redguard/fim.json /etc
-sudo redguard fim check --baseline /var/lib/redguard/fim.json
-sudo redguard ssh-watch --log /var/log/auth.log
-
-# ลงมือหยุดการโจมตี (ลอง --dry-run ก่อน)
-sudo redguard ssh-watch --log /var/log/auth.log --enforce --allow 10.0.0.0/8
-sudo redguard web-watch --log /var/log/nginx/access.log --enforce
-sudo redguard fim check --baseline /var/lib/redguard/fim.json --enforce
-
-# เฝ้าแบบ real-time พร้อมแจ้งเตือน webhook (รองรับ Slack/Discord/JSON) และโหมด --journal สำหรับ SSH
-sudo redguard web-watch --log /var/log/nginx/access.log --follow --enforce --strict-ai --honeypot-path /swagger-internal.json --webhook https://hooks.example.com/...
-sudo redguard ssh-watch --journal --follow --enforce
-sudo redguard fim watch --baseline /var/lib/redguard/fim.json --enforce
-sudo redguard proc-watch --follow --enforce
-
-# หน้าเว็บ dashboard (เปิดจากเครื่องตัวเองผ่าน SSH tunnel; เพิ่ม --fim-baseline / --web-root เพื่อแสดงการ์ด FIM และ web shell)
-sudo redguard web --fim-baseline /var/lib/redguard/fim.json --web-root /var/www/html
-ssh -L 8765:127.0.0.1:8765 you@server     # รันบนเครื่องคุณ แล้วเปิด http://127.0.0.1:8765
-
-# แบน / ปลดแบน / ดูรายการ
-sudo redguard ban 203.0.113.9 --reason "เจอในรายงาน"
-sudo redguard bans
-sudo redguard unban 203.0.113.9
+sudo redguard web --access-log /var/log/nginx/access.log --journal
 ```
+เปิดใช้งานที่ `http://127.0.0.1:8765` (ล็อกอินด้วย token ที่สร้างให้อัตโนมัติ) รองรับภาษาไทยและอังกฤษ
 
-worm ที่ระบาดใน npm และ PyPI ปี 2025–2026 ขโมย token ของผู้ดูแลแพ็กเกจดังแล้วปล่อยเวอร์ชันที่ฝังมัลแวร์ ใครติดตั้งในช่วงไม่กี่ชั่วโมงก่อนถูกจับได้ก็โดน `check-lock` จึงบล็อกเวอร์ชันที่ออกไม่ถึง `--min-age` (ค่าเริ่มต้น `3d`) ทุกตัวใน lock file รวมถึง dependency ทางอ้อม ถ้าต้องใช้เวอร์ชันใหม่ด่วน (เช่นแพตช์ความปลอดภัย) ใส่ `--allow-new <ชื่อ>` หรือ `--allow-new '@scope/*'` ควรรันใน CI ก่อน `npm ci` ส่วน `--offline` ไม่ต่อเน็ตเลย เช็กได้แค่ install script และบรรทัดที่ไม่ pin เวอร์ชัน อายุเวอร์ชันเช็กได้เฉพาะ npm และ PyPI
+## Exit Codes
 
-`doctor` อ่านอย่างเดียว ไม่แก้ config และไม่ต่อเน็ต บอกวิธีแก้ทุกข้อที่เจอ เช่น Redis/MongoDB/MySQL ที่ฟังทุก interface (โดนยึดบ่อยที่สุด), root login ด้วยรหัสผ่าน, ไม่มี jail `sshd`/`redguard` ทำให้ `--enforce` แบนไม่ได้ ควรรันด้วย `sudo` ไม่งั้นบางข้อเช็กไม่ได้ (แสดงเป็น `skip` และ exit 3)
+| รหัส | ความหมาย |
+| --- | --- |
+| `0` | ปกติ ไม่พบสิ่งผิดปกติ |
+| `1` | พบช่องโหว่หรือตรวจจับการโจมตีได้ |
+| `2` | `self-check` ตรวจพบไฟล์ถูกแก้ไขหรือสิทธิ์ไม่ปลอดภัย |
+| `3` | เกิดข้อผิดพลาดในการรันหรือการตั้งค่า |
 
-หน้าเว็บ `redguard web` ฟังเฉพาะ `127.0.0.1` เพื่อความปลอดภัย ให้เปิดผ่าน SSH tunnel หรือ reverse proxy ที่เป็น HTTPS (ใส่ `--host ชื่อโดเมน`) เข้าสู่ระบบด้วยโทเค็นใน `/etc/redguard/web.token` (สร้างให้อัตโนมัติ ดูด้วย `sudo cat`) ทุกการแบนผ่าน fail2ban ลง audit log และไม่แบน IP ใน allowlist หรือ IP ที่คุณใช้เปิดหน้าเว็บอยู่ ใส่ `--read-only` ถ้าอยากให้ดูได้อย่างเดียว ข้อความจากผู้โจมตี (เช่น `<script>`) แสดงเป็นตัวอักษรเท่านั้น ไม่ถูกรัน
-
-`web-watch` แบน IP ทันทีตั้งแต่คำขอแรกที่เรียก script ในโฟลเดอร์อัปโหลดแล้วได้คำตอบ 2xx (แปลว่ามี web shell ทำงานอยู่) และแบน IP ที่ยิงคำขอที่ไม่ใช่ไฟล์ asset เกิน 50 ครั้งใน 10 วินาที ซึ่งเป็นพฤติกรรมของเครื่องมือโจมตีอัตโนมัติอย่าง ARTEX ที่มักเปลี่ยน User-Agent หลบ ถ้าเว็บถูก search engine ไล่เก็บข้อมูลเร็ว ให้ใส่ช่วง IP ของ crawler ใน `--allow` หรือเพิ่ม `--burst-threshold`
-
-หา web shell บนดิสก์ด้วย `sudo redguard webshell-scan /var/www` คำสั่งนี้ไม่แก้ไฟล์ แค่พิมพ์คำสั่ง `chmod 000` ให้ตรวจก่อนรันเอง ทดสอบกับไฟล์ PHP จริง 2,216 ไฟล์ (WordPress, phpMyAdmin, Roundcube) แล้วไม่มีการแจ้งผิด
-
-`web-watch` และ `ban` ต้องใช้ fail2ban jail ชื่อ `redguard` ที่บล็อกทุกพอร์ต (jail `sshd` บล็อกแค่พอร์ต 22) ดูวิธีตั้งที่หัวข้อ "fail2ban jail" ใน README.md
-
-ถ้าเว็บอยู่หลัง CDN หรือ reverse proxy ต้องตั้ง nginx ให้ log IP จริงของผู้ใช้ (`set_real_ip_from`, `real_ip_header`) และใส่ช่วง IP ของ proxy ใน `--allow` ไม่งั้นอาจแบน IP ของ CDN เอง
-
-ตัวกันพลาดของ `--enforce`: ไม่แตะ IP ใน allowlist (loopback, session SSH ที่รัน redguard อยู่, และ `--allow`), แบนผ่าน fail2ban จึงหมดอายุเองตาม `bantime`, process ถูก freeze ด้วย SIGSTOP เป็นค่าเริ่มต้น (สั่ง `kill -CONT` ให้ทำงานต่อได้, ใส่ `--signal kill` เพื่อฆ่าทิ้ง), ไม่แตะ PID 1, ทุก action ลง audit log พร้อมคำสั่ง undo และถ้าเปิด log ไม่ได้จะไม่ทำอะไรเลย
-
-exit code: 0 ปกติ, 1 บล็อกหรือพบสิ่งผิดปกติ, 3 error หรือเช็กไม่ครบ (เช่นต่อ OSV ไม่ได้ ไม่นับว่าผ่าน)
-
-รายละเอียดทั้งหมดดูที่ [README.md](README.md)
+สัญญาอนุญาต: [MIT](LICENSE)
