@@ -615,6 +615,97 @@ pub fn signal_processes(
     Ok(if failed > 0 { 3 } else { 0 })
 }
 
+#[derive(Debug, Clone)]
+pub struct PidTarget {
+    pub pid: u32,
+    pub starttime: Option<u64>,
+    pub comm: Option<String>,
+    pub reason: String,
+}
+
+/// Reads `(starttime_ticks, comm)` from `<proc_root>/<pid>/stat`.
+/// Using `starttime` (field 22) mitigates PID-reuse races in pure safe Rust.
+pub fn read_proc_identity(proc_root: &Path, pid: u32) -> Option<(Option<u64>, String)> {
+    let text = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let open = text.find('(')?;
+    let close = text.rfind(')')?;
+    let comm = text[open + 1..close].to_string();
+    let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    // Fields after `(comm)` start at field 3 (state=0, ppid=1, ..., starttime=19).
+    let starttime = rest.get(19).and_then(|s| s.parse::<u64>().ok());
+    Some((starttime, comm))
+}
+
+/// Verifies that `<proc_root>/<pid>` still belongs to the same process instance
+/// before sending a signal.
+pub fn verify_pid_identity(proc_root: &Path, target: &PidTarget) -> bool {
+    let Some((cur_start, cur_comm)) = read_proc_identity(proc_root, target.pid) else {
+        return false;
+    };
+    if let Some(exp_start) = target.starttime
+        && cur_start != Some(exp_start)
+    {
+        return false;
+    }
+    if let Some(exp_comm) = &target.comm
+        && !exp_comm.is_empty()
+        && !cur_comm.eq_ignore_ascii_case(exp_comm)
+    {
+        return false;
+    }
+    true
+}
+
+/// Stops or kills `PidTarget` processes after enforcing PID 1 / self / parent
+/// guards and verifying `(starttime, comm)` against `/proc/<pid>/stat`.
+pub fn signal_pid_targets(
+    proc_root: &Path,
+    targets: &[PidTarget],
+    signal: Signal,
+    opts: &Opts,
+    runner: &mut dyn Runner,
+) -> Result<u8> {
+    let me = std::process::id();
+    let parent = parent_pid(proc_root, me);
+    let mut actions = Vec::new();
+    for t in targets {
+        if t.pid <= 1 || t.pid == me || Some(t.pid) == parent {
+            continue;
+        }
+        if (t.starttime.is_some() || t.comm.is_some()) && !verify_pid_identity(proc_root, t) {
+            eprintln!(
+                "redguard: skipping pid {} ({}) — PID identity changed before enforcement",
+                t.pid, t.reason
+            );
+            continue;
+        }
+        actions.push(Action {
+            kind: if signal == Signal::Stop {
+                "freeze"
+            } else {
+                "kill"
+            },
+            target: t.pid.to_string(),
+            reason: t.reason.clone(),
+            argv: vec![
+                "kill".into(),
+                format!("-{}", signal.name()),
+                t.pid.to_string(),
+            ],
+            undo: match signal {
+                Signal::Stop => format!("kill -CONT {}", t.pid),
+                Signal::Kill => "none (process ended)".into(),
+            },
+        });
+    }
+    if actions.is_empty() {
+        return Ok(0);
+    }
+    let mut audit = Audit::open(&opts.audit_log, opts.dry_run)?;
+    let failed = execute(&actions, opts.dry_run, &mut audit, runner);
+    Ok(if failed > 0 { 3 } else { 0 })
+}
+
 /// Stops or kills arbitrary `(pid, reason)` targets (e.g. suspicious child
 /// processes spotted by `proc-watch`), enforcing PID 1 / self / parent guards
 /// and recording every action in the audit log.
@@ -625,36 +716,16 @@ pub fn signal_pids(
     opts: &Opts,
     runner: &mut dyn Runner,
 ) -> Result<u8> {
-    let me = std::process::id();
-    let parent = parent_pid(proc_root, me);
-    let actions: Vec<Action> = targets
+    let pid_targets: Vec<PidTarget> = targets
         .iter()
-        .filter(|(pid, _)| *pid > 1 && *pid != me && Some(*pid) != parent)
-        .map(|(pid, reason)| Action {
-            kind: if signal == Signal::Stop {
-                "freeze"
-            } else {
-                "kill"
-            },
-            target: pid.to_string(),
+        .map(|(pid, reason)| PidTarget {
+            pid: *pid,
+            starttime: None,
+            comm: None,
             reason: reason.clone(),
-            argv: vec![
-                "kill".into(),
-                format!("-{}", signal.name()),
-                pid.to_string(),
-            ],
-            undo: match signal {
-                Signal::Stop => format!("kill -CONT {pid}"),
-                Signal::Kill => "none (process ended)".into(),
-            },
         })
         .collect();
-    if actions.is_empty() {
-        return Ok(0);
-    }
-    let mut audit = Audit::open(&opts.audit_log, opts.dry_run)?;
-    let failed = execute(&actions, opts.dry_run, &mut audit, runner);
-    Ok(if failed > 0 { 3 } else { 0 })
+    signal_pid_targets(proc_root, &pid_targets, signal, opts, runner)
 }
 
 #[cfg(test)]
@@ -898,5 +969,43 @@ mod tests {
         assert!(is_interpreter("/bin/sh"));
         assert!(!is_interpreter("vim"));
         assert!(!is_interpreter("less"));
+    }
+
+    #[test]
+    fn signal_pid_targets_blocks_pid_reuse_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = dir.path().join("proc");
+        let me = std::process::id();
+        fs::create_dir_all(proc.join(me.to_string())).unwrap();
+        fs::write(
+            proc.join(me.to_string()).join("stat"),
+            format!("{me} (redguard) S 999 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"),
+        )
+        .unwrap();
+        // Simulated reused PID 4242: different starttime (99999 instead of 12345) and different comm.
+        fs::create_dir_all(proc.join("4242")).unwrap();
+        fs::write(
+            proc.join("4242").join("stat"),
+            "4242 (postgres) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 99999 0 0\n",
+        )
+        .unwrap();
+
+        let o = opts(dir.path(), &[], false);
+        let mut r = Fake::default();
+        let code = signal_pid_targets(
+            &proc,
+            &[PidTarget {
+                pid: 4242,
+                starttime: Some(12345),
+                comm: Some("sh".into()),
+                reason: "nginx spawned sh".into(),
+            }],
+            Signal::Stop,
+            &o,
+            &mut r,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(r.ran.is_empty(), "must never signal a reused PID");
     }
 }

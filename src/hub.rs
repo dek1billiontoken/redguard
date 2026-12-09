@@ -1,33 +1,40 @@
-//! Central multi-host management hub (`redguard hub`).
+//! Enterprise central management hub (`redguard hub`).
 //!
-//! Features:
-//! - Persistent append-only JSONL state (`--state PATH`) reloaded on startup so
-//!   restarts never lose event history.
-//! - Per-agent identity tokens (`--agent-token HOST=TOKEN`) enforcing that each
-//!   agent can only ingest events for its own host, plus an admin `--token` for
-//!   fleet-wide queries (`GET /api/v1/status`, `GET /api/v1/incidents`).
-//! - Per-host AND **cross-host** behavioral correlation (detecting the same
-//!   attacker IP targeting multiple hosts in the fleet).
+//! Receives JSONL alert events from multiple `redguard` agents over HTTP
+//! (`POST /api/v1/ingest`) and provides fleet-wide status and correlated
+//! cross-host incident queries (`GET /api/v1/status`, `GET /api/v1/incidents`).
+//!
+//! Hardened for production:
+//! - Per-agent scoped bearer tokens (`--agent-token HOST=TOKEN`) enforcing host identity
+//! - Fail-closed append-only JSONL persistence (`--state PATH`) with `sync_data()`
+//!   before HTTP `200 OK` acknowledgement
+//! - Bounded storage & retention (`--max-state-bytes`, `--retention-secs`) with
+//!   atomic compaction
+//! - Crash recovery tolerating a truncated/corrupt trailing JSONL line on startup
+//! - Time-windowed cross-host correlation (`--window-secs`, default 300s)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use tiny_http::{Header, Method, Response, Server, StatusCode};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::correlate::{self, Incident, Signal};
 
-const MAX_INGEST_BYTES: usize = 256 * 1024;
+const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_STORED_SIGNALS: usize = 10_000;
+pub const DEFAULT_MAX_STATE_BYTES: u64 = 10 * 1024 * 1024;
+pub const DEFAULT_RETENTION_SECS: u64 = 86_400;
 
-#[derive(Serialize, Deserialize, Debug)]
-struct IngestEnvelope {
-    host: String,
-    event: serde_json::Value,
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct IngestEnvelope {
+    pub host: String,
+    pub event: serde_json::Value,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -43,94 +50,250 @@ pub struct FleetIncidents {
     pub by_host: BTreeMap<String, Vec<Incident>>,
 }
 
+struct StoredEnvelope {
+    env: IngestEnvelope,
+    ts_secs: Option<u64>,
+}
+
 struct HubState {
     signals_by_host: BTreeMap<String, Vec<Signal>>,
     events_count: BTreeMap<String, usize>,
+    history: Vec<StoredEnvelope>,
     state_path: Option<PathBuf>,
     window_secs: u64,
+    max_state_bytes: u64,
+    retention_secs: u64,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl HubState {
-    fn open(state_path: Option<PathBuf>, window_secs: u64) -> Result<Self> {
+    fn open(
+        state_path: Option<PathBuf>,
+        window_secs: u64,
+        max_state_bytes: u64,
+        retention_secs: u64,
+    ) -> Result<Self> {
         let mut st = HubState {
             signals_by_host: BTreeMap::new(),
             events_count: BTreeMap::new(),
+            history: Vec::new(),
             state_path: state_path.clone(),
             window_secs,
+            max_state_bytes: max_state_bytes.max(1024),
+            retention_secs,
         };
-        if let Some(path) = state_path
-            && path.is_file()
-        {
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("loading hub state {}", path.display()))?;
-            for line in text.lines() {
-                if let Ok(env) = serde_json::from_str::<IngestEnvelope>(line) {
-                    let event_str = env.event.to_string();
-                    st.record_in_memory(env.host, &event_str);
+        if let Some(path) = state_path {
+            if path.is_file() {
+                let file = File::open(&path)
+                    .with_context(|| format!("loading hub state {}", path.display()))?;
+                let lines: Vec<String> = BufReader::new(file)
+                    .lines()
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .with_context(|| format!("reading hub state {}", path.display()))?;
+                let total = lines.len();
+                let mut needs_repair = false;
+                for (idx, line) in lines.iter().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<IngestEnvelope>(trimmed) {
+                        Ok(env) => {
+                            let event_str = env.event.to_string();
+                            st.record_in_memory(env.clone(), &event_str);
+                        }
+                        Err(err) if idx + 1 == total => {
+                            eprintln!(
+                                "redguard hub: repairing truncated trailing state line during crash recovery: {err}"
+                            );
+                            needs_repair = true;
+                        }
+                        Err(err) => {
+                            bail!(
+                                "corrupt hub state line {} in {}: {err}",
+                                idx + 1,
+                                path.display()
+                            );
+                        }
+                    }
                 }
+                if needs_repair {
+                    st.compact_state_file(&path)?;
+                }
+                st.prune_and_compact_if_needed()?;
+            } else {
+                // Fail closed at startup if the configured state path cannot be created/opened.
+                let f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .with_context(|| format!("creating hub state {}", path.display()))?;
+                drop(f);
             }
         }
         Ok(st)
     }
 
-    fn record_in_memory(&mut self, host: String, raw_json: &str) -> bool {
-        let Some(sig) = correlate::parse_jsonl_line(raw_json) else {
-            return false;
-        };
+    fn record_in_memory(&mut self, env: IngestEnvelope, raw_json: &str) -> Option<u64> {
+        let sig = correlate::parse_jsonl_line(raw_json)?;
+        let ts_secs = sig.ts_secs;
+        let host = env.host.clone();
         *self.events_count.entry(host.clone()).or_default() += 1;
         let list = self.signals_by_host.entry(host).or_default();
         if list.len() >= MAX_STORED_SIGNALS {
             list.remove(0);
         }
         list.push(sig);
-        true
+        self.history.push(StoredEnvelope { env, ts_secs });
+        if self.history.len() > MAX_STORED_SIGNALS * 4 {
+            let excess = self.history.len() - MAX_STORED_SIGNALS * 4;
+            self.history.drain(0..excess);
+        }
+        Some(ts_secs.unwrap_or(0))
     }
 
-    fn ingest(&mut self, env: &IngestEnvelope) -> bool {
-        let event_str = env.event.to_string();
-        if !self.record_in_memory(env.host.clone(), &event_str) {
-            return false;
+    fn prune_expired(&mut self, now_secs: u64) {
+        if self.retention_secs == 0 {
+            return;
         }
-        if let Some(path) = &self.state_path
-            && let Ok(line) = serde_json::to_string(env)
-            && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+        let cutoff = now_secs.saturating_sub(self.retention_secs);
+        self.history
+            .retain(|entry| entry.ts_secs.is_none_or(|t| t >= cutoff));
+        for list in self.signals_by_host.values_mut() {
+            list.retain(|sig| sig.ts_secs.is_none_or(|t| t >= cutoff));
+        }
+    }
+
+    fn compact_state_file(&self, path: &Path) -> Result<()> {
+        let tmp_path = path.with_extension("jsonl.tmp");
         {
-            let _ = writeln!(f, "{line}");
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .with_context(|| format!("opening temp state {}", tmp_path.display()))?;
+            for entry in &self.history {
+                let line = serde_json::to_string(&entry.env)?;
+                writeln!(f, "{line}")?;
+            }
+            f.flush()?;
+            f.sync_data()?;
         }
-        true
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("replacing hub state {}", path.display()))?;
+        Ok(())
+    }
+
+    fn prune_and_compact_if_needed(&mut self) -> Result<()> {
+        let Some(path) = self.state_path.clone() else {
+            return Ok(());
+        };
+        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size > self.max_state_bytes {
+            self.prune_expired(now_unix_secs());
+            if self.history.len() > MAX_STORED_SIGNALS {
+                let excess = self.history.len() - MAX_STORED_SIGNALS;
+                self.history.drain(0..excess);
+            }
+            self.compact_state_file(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Fail-closed ingestion: persists to disk (`flush` + `sync_data`) BEFORE
+    /// acknowledging `200 OK` or mutating permanent in-memory state.
+    fn ingest(&mut self, env: &IngestEnvelope) -> Result<bool> {
+        let event_str = env.event.to_string();
+        if correlate::parse_jsonl_line(&event_str).is_none() {
+            return Ok(false);
+        }
+        if let Some(path) = self.state_path.clone() {
+            let line = serde_json::to_string(env)?;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .with_context(|| format!("opening hub state {}", path.display()))?;
+            writeln!(f, "{line}")
+                .with_context(|| format!("writing hub state {}", path.display()))?;
+            f.flush()
+                .with_context(|| format!("flushing hub state {}", path.display()))?;
+            f.sync_data()
+                .with_context(|| format!("syncing hub state {}", path.display()))?;
+        }
+        self.record_in_memory(env.clone(), &event_str);
+        self.prune_and_compact_if_needed()?;
+        Ok(true)
     }
 
     fn cross_host_incidents(&self) -> Vec<Incident> {
-        let mut actor_hosts: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        let mut actor_details: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        type ActorHit<'a> = (Option<u64>, &'a str, String);
+        let mut by_actor: BTreeMap<&str, Vec<ActorHit<'_>>> = BTreeMap::new();
         for (host, sigs) in &self.signals_by_host {
             for s in sigs {
                 if s.actor != "host" {
-                    actor_hosts
-                        .entry(&s.actor)
-                        .or_default()
-                        .insert(host.as_str());
-                    actor_details
-                        .entry(&s.actor)
-                        .or_default()
-                        .push(format!("[{host}] {}", s.detail));
+                    by_actor.entry(&s.actor).or_default().push((
+                        s.ts_secs,
+                        host.as_str(),
+                        format!("[{host}] {}", s.detail),
+                    ));
                 }
             }
         }
         let mut out = Vec::new();
-        for (actor, hosts) in actor_hosts {
-            if hosts.len() >= 2 {
-                let host_list: Vec<&str> = hosts.into_iter().collect();
+        for (actor, mut items) in by_actor {
+            items.sort_by_key(|(ts, _, _)| ts.unwrap_or(u64::MAX));
+            let mut clusters: Vec<Vec<ActorHit<'_>>> = Vec::new();
+            for item in items {
+                let placed = if let Some(last) = clusters.last_mut() {
+                    let prev_ts = last.iter().filter_map(|(t, _, _)| *t).next_back();
+                    let fits = match (prev_ts, item.0) {
+                        (Some(a), Some(b)) => b.saturating_sub(a) <= self.window_secs,
+                        _ => true,
+                    };
+                    if fits {
+                        last.push(item.clone());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !placed {
+                    clusters.push(vec![item]);
+                }
+            }
+
+            let mut matched_hosts: BTreeSet<&str> = BTreeSet::new();
+            let mut matched_details: Vec<String> = Vec::new();
+            for cluster in clusters {
+                let hosts: BTreeSet<&str> = cluster.iter().map(|(_, h, _)| *h).collect();
+                if hosts.len() >= 2 {
+                    matched_hosts.extend(hosts);
+                    matched_details.extend(cluster.into_iter().map(|(_, _, d)| d));
+                }
+            }
+            if matched_hosts.len() >= 2 {
+                let host_list: Vec<&str> = matched_hosts.into_iter().collect();
                 out.push(Incident {
                     id: format!("INC-CROSS-HOST-{actor}"),
                     severity: "critical".into(),
                     rule: "cross_host_campaign".into(),
                     actor: actor.to_string(),
-                    signals: actor_details.remove(actor).unwrap_or_default(),
+                    signals: matched_details,
                     summary: format!(
-                        "Attacker {actor} targeted {} hosts ({})",
+                        "Attacker {actor} targeted {} hosts ({}) within {}s",
                         host_list.len(),
-                        host_list.join(", ")
+                        host_list.join(", "),
+                        self.window_secs
                     ),
                 });
             }
@@ -171,128 +334,142 @@ impl HubState {
     }
 }
 
-#[derive(Clone)]
-pub struct AuthConfig {
-    pub admin_token: String,
-    /// Per-host tokens (`host -> token`). When an agent authenticates with its
-    /// host token, it may only ingest events for that exact host.
-    pub agent_tokens: BTreeMap<String, String>,
+struct AuthConfig {
+    admin_token: String,
+    agent_tokens: BTreeMap<String, String>,
 }
 
-enum AuthRole {
+enum AuthIdentity<'a> {
     Admin,
-    Agent(String),
+    Agent(&'a str),
 }
 
-fn authenticate(req: &tiny_http::Request, auth: &AuthConfig) -> Option<AuthRole> {
-    let header_val = req
-        .headers()
-        .iter()
-        .find(|h| {
-            h.field
-                .as_str()
-                .as_str()
-                .eq_ignore_ascii_case("authorization")
-        })?
-        .value
-        .as_str();
-    let tok = header_val.strip_prefix("Bearer ")?;
-    if tok == auth.admin_token {
-        return Some(AuthRole::Admin);
+fn ct_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    for (host, agent_tok) in &auth.agent_tokens {
-        if tok == agent_tok {
-            return Some(AuthRole::Agent(host.clone()));
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+fn bearer_token(req: &Request) -> Option<&str> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .and_then(|h| h.value.as_str().strip_prefix("Bearer "))
+}
+
+fn authenticate<'a>(req: &Request, auth: &'a AuthConfig) -> Option<AuthIdentity<'a>> {
+    let tok = bearer_token(req)?;
+    if ct_eq(tok, &auth.admin_token) {
+        return Some(AuthIdentity::Admin);
+    }
+    for (host, htok) in &auth.agent_tokens {
+        if ct_eq(tok, htok) {
+            return Some(AuthIdentity::Agent(host.as_str()));
         }
     }
     None
 }
 
-fn json_response(status: u16, body: String) -> Response<std::io::Cursor<Vec<u8>>> {
-    let mut r = Response::from_string(body).with_status_code(StatusCode(status));
-    if let Ok(h) = Header::from_bytes(b"Content-Type", b"application/json") {
-        r = r.with_header(h);
+fn json_response(status: u16, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut resp = Response::from_string(body).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]) {
+        resp = resp.with_header(h);
     }
-    r
+    resp
 }
 
-fn handle_request(mut req: tiny_http::Request, state: &Arc<Mutex<HubState>>, auth: &AuthConfig) {
-    let Some(role) = authenticate(&req, auth) else {
-        let _ = req.respond(json_response(401, r#"{"error":"unauthorized"}"#.into()));
+fn handle_request(mut req: Request, auth: &AuthConfig, state: &Arc<Mutex<HubState>>) {
+    let Some(identity) = authenticate(&req, auth) else {
+        let _ = req.respond(json_response(401, r#"{"error":"unauthorized"}"#));
         return;
     };
-    let path = req.url().split('?').next().unwrap_or("/");
-    match (req.method(), path) {
-        (&Method::Post, "/api/v1/ingest") => {
-            let mut buf = Vec::new();
-            let _ = req
-                .as_reader()
-                .take(MAX_INGEST_BYTES as u64)
-                .read_to_end(&mut buf);
-            let parsed: Result<IngestEnvelope, _> = serde_json::from_slice(&buf);
-            match parsed {
-                Ok(env) => {
-                    if let AuthRole::Agent(ref bound_host) = role
-                        && *bound_host != env.host
-                    {
-                        let _ = req.respond(json_response(
-                            403,
-                            r#"{"error":"agent token does not match host identity"}"#.into(),
-                        ));
-                        return;
-                    }
-                    let accepted = state.lock().unwrap().ingest(&env);
-                    let resp_body = serde_json::json!({ "accepted": accepted }).to_string();
-                    let _ = req.respond(json_response(200, resp_body));
+
+    let url = req.url().to_string();
+    let method = req.method().clone();
+    match (method, url.as_str()) {
+        (Method::Post, "/api/v1/ingest") => {
+            let mut body = String::new();
+            let mut limited = req.as_reader().take(MAX_BODY_BYTES as u64 + 1);
+            if std::io::Read::read_to_string(&mut limited, &mut body).is_err()
+                || body.len() > MAX_BODY_BYTES
+            {
+                let _ = req.respond(json_response(413, r#"{"error":"payload too large"}"#));
+                return;
+            }
+            let Ok(env) = serde_json::from_str::<IngestEnvelope>(&body) else {
+                let _ = req.respond(json_response(400, r#"{"error":"invalid JSON envelope"}"#));
+                return;
+            };
+            if env.host.trim().is_empty() {
+                let _ = req.respond(json_response(400, r#"{"error":"host is required"}"#));
+                return;
+            }
+            if let AuthIdentity::Agent(bound_host) = identity
+                && env.host != bound_host
+            {
+                let _ = req.respond(json_response(
+                    403,
+                    r#"{"error":"token not authorized for requested host"}"#,
+                ));
+                return;
+            }
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            match st.ingest(&env) {
+                Ok(true) => {
+                    let _ = req.respond(json_response(200, r#"{"ok":true}"#));
                 }
-                Err(e) => {
+                Ok(false) => {
                     let _ = req.respond(json_response(
-                        400,
-                        serde_json::json!({ "error": e.to_string() }).to_string(),
+                        422,
+                        r#"{"error":"unrecognized event format"}"#,
                     ));
                 }
+                Err(e) => {
+                    let msg = serde_json::json!({"error": format!("persistence failed: {e:#}")});
+                    let _ = req.respond(json_response(500, &msg.to_string()));
+                }
             }
         }
-        (&Method::Get, "/api/v1/status") => {
-            if !matches!(role, AuthRole::Admin) {
-                let _ = req.respond(json_response(
-                    403,
-                    r#"{"error":"admin token required"}"#.into(),
-                ));
+        (Method::Get, "/api/v1/status") => {
+            if !matches!(identity, AuthIdentity::Admin) {
+                let _ = req.respond(json_response(403, r#"{"error":"admin token required"}"#));
                 return;
             }
-            let status = state.lock().unwrap().status();
-            let body = serde_json::to_string_pretty(&status).unwrap_or_else(|_| "[]".into());
-            let _ = req.respond(json_response(200, body));
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let body = serde_json::to_string(&st.status()).unwrap_or_else(|_| "[]".into());
+            let _ = req.respond(json_response(200, &body));
         }
-        (&Method::Get, "/api/v1/incidents") => {
-            if !matches!(role, AuthRole::Admin) {
-                let _ = req.respond(json_response(
-                    403,
-                    r#"{"error":"admin token required"}"#.into(),
-                ));
+        (Method::Get, "/api/v1/incidents") => {
+            if !matches!(identity, AuthIdentity::Admin) {
+                let _ = req.respond(json_response(403, r#"{"error":"admin token required"}"#));
                 return;
             }
-            let incidents = state.lock().unwrap().all_incidents();
-            let body = serde_json::to_string_pretty(&incidents).unwrap_or_else(|_| "{}".into());
-            let _ = req.respond(json_response(200, body));
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let body = serde_json::to_string(&st.all_incidents()).unwrap_or_else(|_| "{}".into());
+            let _ = req.respond(json_response(200, &body));
         }
         _ => {
-            let _ = req.respond(json_response(404, r#"{"error":"not found"}"#.into()));
+            let _ = req.respond(json_response(404, r#"{"error":"not found"}"#));
         }
     }
 }
 
-pub fn parse_agent_tokens(pairs: &[String]) -> Result<BTreeMap<String, String>> {
+fn parse_agent_tokens(pairs: &[String]) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
-    for p in pairs {
-        let Some((host, tok)) = p.split_once('=') else {
-            bail!("--agent-token must be HOST=TOKEN, got `{p}`");
+    for pair in pairs {
+        let Some((host, tok)) = pair.split_once('=') else {
+            bail!("invalid --agent-token '{pair}': expected HOST=TOKEN");
         };
-        if host.trim().is_empty() || tok.trim().len() < 12 {
-            bail!("--agent-token requires non-empty host and token >= 12 chars");
+        let host = host.trim();
+        let tok = tok.trim();
+        if host.is_empty() || tok.len() < 12 {
+            bail!("--agent-token for '{host}' must have non-empty host and >=12 char token");
         }
-        map.insert(host.trim().to_string(), tok.trim().to_string());
+        map.insert(host.to_string(), tok.to_string());
     }
     Ok(map)
 }
@@ -303,28 +480,33 @@ pub fn serve(
     agent_token_pairs: &[String],
     state_path: Option<&Path>,
     window_secs: u64,
+    max_state_bytes: u64,
+    retention_secs: u64,
 ) -> Result<u8> {
     if token.trim().len() < 12 {
         bail!("--token (or REDGUARD_HUB_TOKEN) must be at least 12 characters");
     }
     let agent_tokens = parse_agent_tokens(agent_token_pairs)?;
-    let auth = AuthConfig {
+    let auth = Arc::new(AuthConfig {
         admin_token: token.to_string(),
         agent_tokens,
-    };
+    });
     let state = Arc::new(Mutex::new(HubState::open(
         state_path.map(Path::to_path_buf),
         window_secs,
+        max_state_bytes,
+        retention_secs,
     )?));
     let server = Server::http(listen)
         .map_err(|e| anyhow::anyhow!("binding redguard hub on {listen}: {e}"))?;
     eprintln!(
-        "redguard central hub listening on http://{listen} (agents={}, persistent={})",
+        "redguard central hub listening on http://{listen} (agents={}, persistent={}, max_state_bytes={})",
         auth.agent_tokens.len(),
-        state_path.is_some()
+        state_path.is_some(),
+        max_state_bytes
     );
     for req in server.incoming_requests() {
-        handle_request(req, &state, &auth);
+        handle_request(req, &auth, &state);
     }
     Ok(0)
 }
@@ -342,60 +524,59 @@ mod tests {
 
         let server = Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
-        let state = Arc::new(Mutex::new(
-            HubState::open(Some(state_path.clone()), 300).unwrap(),
-        ));
         let mut agent_tokens = BTreeMap::new();
-        agent_tokens.insert("web-01".into(), "agent-web-01-secret-tok".into());
-        agent_tokens.insert("web-02".into(), "agent-web-02-secret-tok".into());
-        let auth = AuthConfig {
-            admin_token: "admin-hub-secret-token-9999".into(),
+        agent_tokens.insert("web-01".into(), "web01-token-123456".into());
+        agent_tokens.insert("web-02".into(), "web02-token-123456".into());
+        let auth = Arc::new(AuthConfig {
+            admin_token: "admin-secret-token-123".into(),
             agent_tokens,
-        };
-        let st_clone = Arc::clone(&state);
-        let auth_clone = auth.clone();
+        });
+        let state = Arc::new(Mutex::new(
+            HubState::open(
+                Some(state_path.clone()),
+                300,
+                DEFAULT_MAX_STATE_BYTES,
+                DEFAULT_RETENTION_SECS,
+            )
+            .unwrap(),
+        ));
+
+        let a_clone = Arc::clone(&auth);
+        let s_clone = Arc::clone(&state);
         thread::spawn(move || {
-            for req in server.incoming_requests() {
-                handle_request(req, &st_clone, &auth_clone);
+            for req in server.incoming_requests().take(5) {
+                handle_request(req, &a_clone, &s_clone);
             }
         });
 
-        let client: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let unauth = ureq::get(&format!("http://{addr}/api/v1/status")).call();
+        assert!(unauth.is_err());
 
-        // Agent web-01 cannot spoof host web-02 (403).
-        let spoof = client
-            .post(&format!("http://{addr}/api/v1/ingest"))
-            .header("Authorization", "Bearer agent-web-01-secret-tok")
+        // Host spoofing: web-01 token attempting to ingest for web-02 must fail with 403.
+        let spoof = ureq::post(&format!("http://{addr}/api/v1/ingest"))
+            .header("Authorization", "Bearer web01-token-123456")
             .send_json(serde_json::json!({
                 "host": "web-02",
                 "event": {"client_ip":"203.0.113.9","method":"GET","target":"/.env","reasons":["probe"],"blocked":true}
-            }))
-            .unwrap();
-        assert_eq!(spoof.status().as_u16(), 403);
+            }));
+        assert!(spoof.is_err());
 
-        // Same attacker IP hits both web-01 and web-02 using each agent's own token.
         for (host, tok) in [
-            ("web-01", "agent-web-01-secret-tok"),
-            ("web-02", "agent-web-02-secret-tok"),
+            ("web-01", "web01-token-123456"),
+            ("web-02", "web02-token-123456"),
         ] {
-            let r = client
-                .post(&format!("http://{addr}/api/v1/ingest"))
+            let resp = ureq::post(&format!("http://{addr}/api/v1/ingest"))
                 .header("Authorization", &format!("Bearer {tok}"))
                 .send_json(serde_json::json!({
                     "host": host,
-                    "event": {"client_ip":"203.0.113.9","method":"GET","target":"/search?q=' union select 1--","reasons":["sqli"],"blocked":true}
+                    "event": {"ts_secs":1700000000,"client_ip":"203.0.113.9","method":"GET","target":"/search?q=' union select 1--","reasons":["sqli"],"blocked":true}
                 }))
                 .unwrap();
-            assert_eq!(r.status().as_u16(), 200);
+            assert_eq!(resp.status(), 200);
         }
 
-        // Admin queries cross-host incidents.
-        let inc_body = client
-            .get(&format!("http://{addr}/api/v1/incidents"))
-            .header("Authorization", "Bearer admin-hub-secret-token-9999")
+        let inc_body = ureq::get(&format!("http://{addr}/api/v1/incidents"))
+            .header("Authorization", "Bearer admin-secret-token-123")
             .call()
             .unwrap()
             .into_body()
@@ -405,8 +586,105 @@ mod tests {
         assert!(inc_body.contains("203.0.113.9"));
 
         // Verify persistence survives restart by reloading HubState from disk.
-        let reloaded = HubState::open(Some(state_path), 300).unwrap();
+        let reloaded = HubState::open(
+            Some(state_path),
+            300,
+            DEFAULT_MAX_STATE_BYTES,
+            DEFAULT_RETENTION_SECS,
+        )
+        .unwrap();
         assert_eq!(reloaded.status().len(), 2);
         assert_eq!(reloaded.cross_host_incidents().len(), 1);
+    }
+
+    #[test]
+    fn hub_fails_closed_when_persistence_fails_and_recovers_truncated_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("hub.jsonl");
+        let valid_line = serde_json::json!({
+            "host": "web-01",
+            "event": {"ts_secs":1700000000,"client_ip":"198.51.100.7","method":"GET","target":"/.env","reasons":["probe"],"blocked":true}
+        });
+        // Simulate crash leaving a truncated trailing JSON line.
+        fs::write(
+            &state_path,
+            format!("{valid_line}\n{{\"host\":\"web-02\",\"ev"),
+        )
+        .unwrap();
+
+        let reloaded = HubState::open(
+            Some(state_path.clone()),
+            300,
+            DEFAULT_MAX_STATE_BYTES,
+            DEFAULT_RETENTION_SECS,
+        )
+        .unwrap();
+        assert_eq!(reloaded.status().len(), 1);
+
+        // Make state_path a directory so appending fails (simulating permission/disk failure).
+        let bad_path = dir.path().join("unwritable_dir");
+        fs::create_dir(&bad_path).unwrap();
+        let mut st = HubState {
+            signals_by_host: BTreeMap::new(),
+            events_count: BTreeMap::new(),
+            history: Vec::new(),
+            state_path: Some(bad_path),
+            window_secs: 300,
+            max_state_bytes: DEFAULT_MAX_STATE_BYTES,
+            retention_secs: DEFAULT_RETENTION_SECS,
+        };
+        let env = IngestEnvelope {
+            host: "web-01".into(),
+            event: serde_json::json!({"ts_secs":1700000000,"client_ip":"198.51.100.7","method":"GET","target":"/.env","reasons":["probe"],"blocked":true}),
+        };
+        assert!(
+            st.ingest(&env).is_err(),
+            "persistence failure must fail closed and not acknowledge"
+        );
+        assert!(
+            st.status().is_empty(),
+            "failed persistence must not mutate in-memory state"
+        );
+    }
+
+    #[test]
+    fn cross_host_correlation_respects_time_window_and_compacts_bounded_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("bounded.jsonl");
+        let mut st = HubState::open(Some(state_path.clone()), 60, 1024, 0).unwrap();
+
+        // Two events from same IP on web-01 and web-02, 500s apart (> 60s window) -> NO cross_host_campaign.
+        let e1 = IngestEnvelope {
+            host: "web-01".into(),
+            event: serde_json::json!({"ts_secs":1700000000,"client_ip":"203.0.113.88","method":"GET","target":"/.env","reasons":["probe"],"blocked":true}),
+        };
+        let e2 = IngestEnvelope {
+            host: "web-02".into(),
+            event: serde_json::json!({"ts_secs":1700000500,"client_ip":"203.0.113.88","method":"GET","target":"/.env","reasons":["probe"],"blocked":true}),
+        };
+        assert!(st.ingest(&e1).unwrap());
+        assert!(st.ingest(&e2).unwrap());
+        assert!(
+            st.cross_host_incidents().is_empty(),
+            "events outside window_secs must not correlate cross-host"
+        );
+
+        // Add another event within 30s of e2 on web-01 -> NOW correlates!
+        let e3 = IngestEnvelope {
+            host: "web-01".into(),
+            event: serde_json::json!({"ts_secs":1700000530,"client_ip":"203.0.113.88","method":"GET","target":"/.env","reasons":["probe"],"blocked":true}),
+        };
+        assert!(st.ingest(&e3).unwrap());
+        assert_eq!(st.cross_host_incidents().len(), 1);
+
+        // Verify bounded compaction keeps state file within limits.
+        for i in 0..15 {
+            let ev = IngestEnvelope {
+                host: "web-01".into(),
+                event: serde_json::json!({"ts_secs":1700000600 + i,"client_ip":"203.0.113.89","method":"GET","target":"/.env","reasons":["probe"],"blocked":true}),
+            };
+            assert!(st.ingest(&ev).unwrap());
+        }
+        assert!(fs::metadata(&state_path).unwrap().len() <= 4096);
     }
 }

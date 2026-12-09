@@ -327,6 +327,12 @@ enum Cmd {
         /// Correlation time window in seconds (default: 300).
         #[arg(long, default_value_t = correlate::DEFAULT_WINDOW_SECS)]
         window_secs: u64,
+        /// Maximum state file size in bytes before retention/compaction runs (default: 10 MiB).
+        #[arg(long, default_value_t = hub::DEFAULT_MAX_STATE_BYTES)]
+        max_state_bytes: u64,
+        /// Retention window in seconds for compacted state entries (default: 86400).
+        #[arg(long, default_value_t = hub::DEFAULT_RETENTION_SECS)]
+        retention_secs: u64,
     },
     /// Verify redguard's own binary integrity (SHA-256) and file permissions.
     SelfCheck {
@@ -679,11 +685,21 @@ fn main() -> ExitCode {
             agent_tokens,
             state,
             window_secs,
+            max_state_bytes,
+            retention_secs,
         } => {
             let tok = token
                 .or_else(|| std::env::var("REDGUARD_HUB_TOKEN").ok())
                 .unwrap_or_default();
-            hub::serve(&listen, &tok, &agent_tokens, state.as_deref(), window_secs)
+            hub::serve(
+                &listen,
+                &tok,
+                &agent_tokens,
+                state.as_deref(),
+                window_secs,
+                max_state_bytes,
+                retention_secs,
+            )
         }
         Cmd::SelfCheck {
             configs,

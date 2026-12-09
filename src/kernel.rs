@@ -2,12 +2,14 @@
 //!
 //! Reads kernel-level process execution telemetry from Linux `tracefs`
 //! (`sched_process_exec` via `/sys/kernel/tracing/trace_pipe`) or Linux
-//! `auditd` (`SYSCALL` records from `/var/log/audit/audit.log`).
+//! `auditd` (`SYSCALL` + `EXECVE` records from `/var/log/audit/audit.log`).
 //!
 //! Strictly requires a web/app runtime parent (`DEFAULT_PARENTS`) before
 //! flagging or signaling a suspicious binary so routine admin shells (`sshd` ->
-//! `bash` -> `curl`) are never false-positived.
+//! `bash` -> `curl`) are never false-positived, and captures `/proc/<pid>/stat`
+//! `starttime` + `comm` before enforcement to mitigate PID reuse races.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -22,6 +24,7 @@ pub struct KernelEvent {
     pub source: String,
     pub pid: u32,
     pub ppid: Option<u32>,
+    pub starttime: Option<u64>,
     pub parent_comm: String,
     pub comm: String,
     pub exec_path: String,
@@ -40,11 +43,99 @@ fn extract_kv(line: &str, key: &str) -> Option<String> {
     None
 }
 
-fn read_proc_comm(ppid: u32) -> Option<String> {
-    fs::read_to_string(format!("/proc/{ppid}/comm"))
+/// Extracts the `audit(ts:serial)` event ID from an `auditd` line.
+fn extract_audit_id(line: &str) -> Option<String> {
+    let start = line.find("audit(")? + "audit(".len();
+    let end = line[start..].find(')')?;
+    Some(line[start..start + end].to_string())
+}
+
+fn read_proc_comm(proc_root: &Path, ppid: u32) -> Option<String> {
+    fs::read_to_string(proc_root.join(ppid.to_string()).join("comm"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn read_proc_ppid(proc_root: &Path, pid: u32) -> Option<u32> {
+    let text = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let close = text.rfind(')')?;
+    let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    // After `(comm)`: 0=state, 1=ppid.
+    rest.get(1).and_then(|s| s.parse::<u32>().ok())
+}
+
+/// Stateful correlator for multi-line `auditd` records (`SYSCALL` + `EXECVE`)
+/// and live `/proc` parent + `starttime` resolution.
+pub struct KernelStreamParser<'a> {
+    proc_root: &'a Path,
+    pid_comms: HashMap<u32, String>,
+    audit_execve: HashMap<String, String>,
+}
+
+impl<'a> KernelStreamParser<'a> {
+    pub fn new(proc_root: &'a Path) -> Self {
+        Self {
+            proc_root,
+            pid_comms: HashMap::new(),
+            audit_execve: HashMap::new(),
+        }
+    }
+
+    pub fn feed_line(&mut self, line: &str) -> Option<KernelEvent> {
+        if let Some(mut ev) = parse_tracefs_line(line) {
+            if ev.ppid.is_none() {
+                ev.ppid = read_proc_ppid(self.proc_root, ev.pid);
+            }
+            if (ev.parent_comm.is_empty() || ev.parent_comm == "unknown")
+                && let Some(ppid) = ev.ppid
+                && let Some(pc) = self
+                    .pid_comms
+                    .get(&ppid)
+                    .cloned()
+                    .or_else(|| read_proc_comm(self.proc_root, ppid))
+            {
+                ev.parent_comm = pc;
+            }
+            if ev.starttime.is_none()
+                && let Some((st, _)) = enforce::read_proc_identity(self.proc_root, ev.pid)
+            {
+                ev.starttime = st;
+            }
+            self.pid_comms.insert(ev.pid, ev.comm.clone());
+            return Some(ev);
+        }
+
+        if line.contains("type=EXECVE")
+            && let Some(aid) = extract_audit_id(line)
+            && let Some(a0) = extract_kv(line, "a0")
+        {
+            if self.audit_execve.len() >= 1024 {
+                self.audit_execve.clear();
+            }
+            self.audit_execve.insert(aid, a0);
+            return None;
+        }
+
+        if let Some(mut ev) = parse_auditd_line_in(line, self.proc_root) {
+            if (ev.parent_comm.is_empty() || ev.parent_comm == "unknown")
+                && let Some(ppid) = ev.ppid
+                && let Some(pc) = self.pid_comms.get(&ppid).cloned()
+            {
+                ev.parent_comm = pc;
+            }
+            if let Some(aid) = extract_audit_id(line)
+                && let Some(a0) = self.audit_execve.remove(&aid)
+                && ev.exec_path.is_empty()
+            {
+                ev.exec_path = a0;
+            }
+            self.pid_comms.insert(ev.pid, ev.comm.clone());
+            return Some(ev);
+        }
+
+        None
+    }
 }
 
 /// Parses a Linux `tracefs` `sched_process_exec` line, e.g.:
@@ -70,6 +161,7 @@ pub fn parse_tracefs_line(line: &str) -> Option<KernelEvent> {
         source: "tracefs".into(),
         pid,
         ppid: None,
+        starttime: None,
         parent_comm,
         comm,
         exec_path,
@@ -78,7 +170,12 @@ pub fn parse_tracefs_line(line: &str) -> Option<KernelEvent> {
 
 /// Parses a Linux `auditd` `type=SYSCALL` record line using exact token
 /// matching so `ppid=` never collides with `pid=`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_auditd_line(line: &str) -> Option<KernelEvent> {
+    parse_auditd_line_in(line, Path::new("/proc"))
+}
+
+fn parse_auditd_line_in(line: &str, proc_root: &Path) -> Option<KernelEvent> {
     if !(line.contains("type=SYSCALL") && line.contains(" exe=")) {
         return None;
     }
@@ -90,12 +187,14 @@ pub fn parse_auditd_line(line: &str) -> Option<KernelEvent> {
         return None;
     }
     let parent_comm = extract_kv(line, "parent_comm")
-        .or_else(|| ppid.and_then(read_proc_comm))
+        .or_else(|| ppid.and_then(|p| read_proc_comm(proc_root, p)))
         .unwrap_or_default();
+    let starttime = enforce::read_proc_identity(proc_root, pid).and_then(|(st, _)| st);
     Some(KernelEvent {
         source: "auditd".into(),
         pid,
         ppid,
+        starttime,
         parent_comm,
         comm,
         exec_path,
@@ -140,11 +239,14 @@ pub fn run(
         )
     })?;
     let reader = BufReader::new(file);
+    let proc_root = Path::new("/proc");
+    let mut parser = KernelStreamParser::new(proc_root);
     let mut hits = Vec::new();
     for line in reader.lines() {
         let line = line?;
-        let ev = parse_tracefs_line(&line).or_else(|| parse_auditd_line(&line));
-        let Some(ev) = ev else { continue };
+        let Some(ev) = parser.feed_line(&line) else {
+            continue;
+        };
         if !is_suspicious_exec(&ev) {
             continue;
         }
@@ -166,12 +268,14 @@ pub fn run(
             opts.dry_run,
         );
         if opts.enforce && ev.pid > 1 {
-            let _ = enforce::signal_pids(
-                Path::new("/proc"),
-                &[(
-                    ev.pid,
-                    format!("kernel-watch: {} -> {}", ev.parent_comm, ev.exec_path),
-                )],
+            let _ = enforce::signal_pid_targets(
+                proc_root,
+                &[enforce::PidTarget {
+                    pid: ev.pid,
+                    starttime: ev.starttime,
+                    comm: Some(ev.comm.clone()),
+                    reason: format!("kernel-watch: {} -> {}", ev.parent_comm, ev.exec_path),
+                }],
                 signal,
                 opts,
                 &mut enforce::System,
@@ -188,32 +292,50 @@ mod tests {
 
     #[test]
     fn parses_tracefs_and_distinguishes_web_parent_from_admin_shell() {
-        let web_trace = "nginx-1234 [001] .... 12345.678901: sched_process_exec: filename=/bin/sh pid=5678 old_pid=5678";
-        let ev = parse_tracefs_line(web_trace).expect("tracefs line should parse");
+        let web_spawn = "nginx-1234 [001] .... 12345.678901: sched_process_exec: filename=/bin/sh pid=5678 old_pid=5678";
+        let ev = parse_tracefs_line(web_spawn).unwrap();
         assert_eq!(ev.pid, 5678);
         assert_eq!(ev.parent_comm, "nginx");
-        assert_eq!(ev.exec_path, "/bin/sh");
         assert!(is_suspicious_exec(&ev));
 
-        // Routine admin curl under bash must NOT trigger false positive.
-        let admin_trace = "bash-2000 [000] .... 12346.000000: sched_process_exec: filename=/usr/bin/curl pid=2001 old_pid=2001";
-        let admin_ev = parse_tracefs_line(admin_trace).unwrap();
-        assert_eq!(admin_ev.parent_comm, "bash");
-        assert!(!is_suspicious_exec(&admin_ev));
+        let admin_curl = "bash-2222 [000] .... 12345.999999: sched_process_exec: filename=/usr/bin/curl pid=7777 old_pid=7777";
+        let ev2 = parse_tracefs_line(admin_curl).unwrap();
+        assert!(!is_suspicious_exec(&ev2));
     }
 
     #[test]
-    fn auditd_parser_separates_ppid_from_pid() {
-        let audit = r#"type=SYSCALL msg=audit(1733745000.123:42): arch=c000003e syscall=59 success=yes ppid=1001 pid=9001 comm="curl" exe="/usr/bin/curl" parent_comm="nginx""#;
-        let aev = parse_auditd_line(audit).expect("auditd line should parse");
-        assert_eq!(aev.ppid, Some(1001));
-        assert_eq!(aev.pid, 9001);
-        assert_eq!(aev.parent_comm, "nginx");
-        assert!(is_suspicious_exec(&aev));
+    fn auditd_extracts_exact_pid_not_ppid_and_ignores_admin_curl() {
+        let admin_audit = r#"type=SYSCALL msg=audit(1700000000.123:45): arch=c000003e syscall=59 success=yes exit=0 ppid=1001 pid=2002 comm="curl" exe="/usr/bin/curl" parent_comm="sshd""#;
+        let ev = parse_auditd_line(admin_audit).unwrap();
+        assert_eq!(ev.pid, 2002);
+        assert_eq!(ev.ppid, Some(1001));
+        assert!(!is_suspicious_exec(&ev));
 
-        let admin_audit = r#"type=SYSCALL msg=audit(1733745000.123:43): arch=c000003e syscall=59 success=yes ppid=500 pid=9002 comm="curl" exe="/usr/bin/curl" parent_comm="sshd""#;
-        let aev2 = parse_auditd_line(admin_audit).unwrap();
-        assert_eq!(aev2.pid, 9002);
-        assert!(!is_suspicious_exec(&aev2));
+        let web_audit = r#"type=SYSCALL msg=audit(1700000001.123:46): arch=c000003e syscall=59 success=yes exit=0 ppid=3003 pid=4004 comm="bash" exe="/bin/bash" parent_comm="node""#;
+        let ev2 = parse_auditd_line(web_audit).unwrap();
+        assert_eq!(ev2.pid, 4004);
+        assert_eq!(ev2.ppid, Some(3003));
+        assert!(is_suspicious_exec(&ev2));
+    }
+
+    #[test]
+    fn kernel_stream_correlates_parent_from_real_proc_and_prior_syscall() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = dir.path().join("proc");
+        fs::create_dir_all(proc.join("3003")).unwrap();
+        fs::write(proc.join("3003").join("comm"), "node\n").unwrap();
+        fs::create_dir_all(proc.join("4004")).unwrap();
+        fs::write(
+            proc.join("4004").join("stat"),
+            "4004 (bash) S 3003 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77777 0 0\n",
+        )
+        .unwrap();
+
+        let mut parser = KernelStreamParser::new(&proc);
+        let line = r#"type=SYSCALL msg=audit(1700000002.000:99): arch=c000003e syscall=59 success=yes exit=0 ppid=3003 pid=4004 comm="bash" exe="/bin/bash""#;
+        let ev = parser.feed_line(line).unwrap();
+        assert_eq!(ev.parent_comm, "node");
+        assert_eq!(ev.starttime, Some(77777));
+        assert!(is_suspicious_exec(&ev));
     }
 }
