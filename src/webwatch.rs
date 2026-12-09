@@ -254,6 +254,26 @@ const PROBE: &[&str] = &[
     "/dump.sql",
     "/database.sql",
 ];
+/// API documentation, debug, and cloud-admin paths harvested by autonomous
+/// agents (such as ARTEX) before chaining exploits.
+const API_RECON: &[&str] = &[
+    "/openapi.json",
+    "/openapi.yaml",
+    "/swagger.json",
+    "/swagger.yaml",
+    "/swagger-ui",
+    "/v2/api-docs",
+    "/v3/api-docs",
+    "/api-docs",
+    "/graphql",
+    "/graphiql",
+    "/debug/pprof",
+    "/debug/vars",
+    "/metrics",
+    "/kudu",
+    "/api/vfs/",
+    "/api/command",
+];
 const SCANNERS: &[&str] = &[
     "sqlmap",
     "nikto",
@@ -271,6 +291,18 @@ const SCANNERS: &[&str] = &[
     "ffuf",
     "feroxbuster",
     "jaeles",
+    "artex",
+    "scopeweaver",
+    "cyberstrike",
+    "norma",
+    "httpx",
+    "katana",
+    "dalfox",
+    "subfinder",
+    "amass",
+    "hydra",
+    "medusa",
+    "burp",
 ];
 
 pub const DEFAULT_LOGIN_PATHS: &[&str] = &[
@@ -362,6 +394,7 @@ pub fn is_shell_path(path: &str, upload_dirs: &[String]) -> bool {
 pub struct Rules {
     pub login_paths: Vec<String>,
     pub upload_dirs: Vec<String>,
+    pub honeypot_paths: Vec<String>,
 }
 
 /// `/x` and `x/` both become `/x/`, lower-cased.
@@ -369,9 +402,27 @@ pub fn dir_pattern(d: &str) -> String {
     format!("/{}/", d.trim_matches('/').to_lowercase())
 }
 
+/// Normalizes a single path (leading slash, no trailing slash, lower-cased).
+pub fn path_pattern(p: &str) -> String {
+    let trimmed = p.trim().trim_end_matches('/').to_lowercase();
+    if trimmed.starts_with('/') {
+        trimmed
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
 impl Rules {
-    /// Empty lists mean the defaults.
+    /// Empty lists mean the defaults (honeypots default to none).
     pub fn new(login_paths: Vec<String>, upload_dirs: Vec<String>) -> Rules {
+        Self::with_honeypots(login_paths, upload_dirs, vec![])
+    }
+
+    pub fn with_honeypots(
+        login_paths: Vec<String>,
+        upload_dirs: Vec<String>,
+        honeypot_paths: Vec<String>,
+    ) -> Rules {
         let login_paths = if login_paths.is_empty() {
             DEFAULT_LOGIN_PATHS.iter().map(|s| s.to_string()).collect()
         } else {
@@ -382,9 +433,15 @@ impl Rules {
         } else {
             upload_dirs.iter().map(|d| dir_pattern(d)).collect()
         };
+        let honeypot_paths = honeypot_paths
+            .into_iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| path_pattern(&p))
+            .collect();
         Rules {
             login_paths,
             upload_dirs,
+            honeypot_paths,
         }
     }
 }
@@ -394,13 +451,16 @@ impl Rules {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Kind {
     Webshell,
+    Honeypot,
     Sqli,
     Xss,
     Traversal,
     Injection,
     Probe,
+    ApiRecon,
     Scanner,
     Login,
+    AuthError,
     Error,
 }
 
@@ -408,13 +468,16 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Kind::Webshell => "webshell",
+            Kind::Honeypot => "honeypot",
             Kind::Sqli => "sqli",
             Kind::Xss => "xss",
             Kind::Traversal => "traversal",
             Kind::Injection => "injection",
             Kind::Probe => "probe",
+            Kind::ApiRecon => "api-recon",
             Kind::Scanner => "scanner",
             Kind::Login => "login",
+            Kind::AuthError => "auth-error",
             Kind::Error => "error",
         }
     }
@@ -423,7 +486,9 @@ impl Kind {
     fn bucket(self) -> &'static str {
         match self {
             Kind::Webshell => "webshell",
+            Kind::Honeypot => "honeypot",
             Kind::Login => "login",
+            Kind::AuthError => "auth",
             Kind::Error => "error",
             _ => "attack",
         }
@@ -444,6 +509,14 @@ pub fn classify(r: &Req, rules: &Rules) -> Vec<Kind> {
     if shell && (200..300).contains(&r.status) {
         kinds.push(Kind::Webshell);
     }
+    let clean_path = path.trim_end_matches('/');
+    if rules
+        .honeypot_paths
+        .iter()
+        .any(|h| clean_path == h || path.starts_with(&format!("{h}/")))
+    {
+        kinds.push(Kind::Honeypot);
+    }
     if any(&t, SQLI) {
         kinds.push(Kind::Sqli);
     }
@@ -463,6 +536,12 @@ pub fn classify(r: &Req, rules: &Rules) -> Vec<Kind> {
     {
         kinds.push(Kind::Probe);
     }
+    if API_RECON
+        .iter()
+        .any(|p| path.starts_with(p) || clean_path == p.trim_end_matches('/'))
+    {
+        kinds.push(Kind::ApiRecon);
+    }
     if any(&ua, SCANNERS) {
         kinds.push(Kind::Scanner);
     }
@@ -470,9 +549,12 @@ pub fn classify(r: &Req, rules: &Rules) -> Vec<Kind> {
         && rules
             .login_paths
             .iter()
-            .any(|l| path.trim_end_matches('/') == l.trim_end_matches('/'))
+            .any(|l| clean_path == l.trim_end_matches('/'))
     {
         kinds.push(Kind::Login);
+    }
+    if matches!(r.status, 401 | 403) {
+        kinds.push(Kind::AuthError);
     }
     if matches!(r.status, 400 | 404) {
         kinds.push(Kind::Error);
@@ -484,16 +566,35 @@ pub fn classify(r: &Req, rules: &Rules) -> Vec<Kind> {
 pub struct Thresholds {
     pub attack: usize,
     pub login: usize,
+    pub auth: usize,
     pub error: usize,
     /// Non-asset requests in `BURST_SECS`.
     pub burst: usize,
 }
 
 impl Thresholds {
+    pub const DEFAULT: Thresholds = Thresholds {
+        attack: 3,
+        login: 10,
+        auth: 20,
+        error: 50,
+        burst: 50,
+    };
+
+    /// Stricter preset tuned for autonomous AI attack agents (e.g. ARTEX).
+    pub const STRICT_AI: Thresholds = Thresholds {
+        attack: 1,
+        login: 5,
+        auth: 10,
+        error: 15,
+        burst: 20,
+    };
+
     fn of(&self, bucket: &str) -> usize {
         match bucket {
-            "webshell" => 1,
+            "webshell" | "honeypot" => 1,
             "login" => self.login,
+            "auth" => self.auth,
             "error" => self.error,
             "burst" => self.burst,
             _ => self.attack,
@@ -558,13 +659,18 @@ pub struct Offender {
     pub requests: usize,
     pub attack: usize,
     pub login: usize,
+    pub auth: usize,
     pub error: usize,
     /// Requests to a live script in an upload dir (or a known shell name).
     pub webshell: usize,
+    /// Requests to configured decoy/honeypot paths (threshold 1).
+    pub honeypot: usize,
     /// Most non-asset requests in any `BURST_SECS` window.
     pub burst: usize,
     /// Paths of live web shells this IP used: investigate the files.
     pub shells: Vec<String>,
+    /// Decoy/honeypot paths this IP touched.
+    pub honeypots: Vec<String>,
     /// Count per kind, e.g. {"sqli": 4, "probe": 2}.
     pub kinds: BTreeMap<&'static str, usize>,
     /// Up to 3 attack requests, secrets masked.
@@ -601,7 +707,15 @@ pub fn offenders(log: &str, t: Thresholds, rules: &Rules) -> Vec<Offender> {
                         o.shells.push(p);
                     }
                 }
+                "honeypot" => {
+                    o.honeypot += 1;
+                    let p = sample(&norm_path(&r.target));
+                    if o.honeypots.len() < 5 && !o.honeypots.contains(&p) {
+                        o.honeypots.push(p);
+                    }
+                }
                 "login" => o.login += 1,
+                "auth" => o.auth += 1,
                 "error" => o.error += 1,
                 _ => is_attack = true,
             }
@@ -628,8 +742,10 @@ pub fn offenders(log: &str, t: Thresholds, rules: &Rules) -> Vec<Offender> {
         .into_iter()
         .filter(|(_, o)| {
             o.webshell >= t.of("webshell")
+                || o.honeypot >= t.of("honeypot")
                 || o.attack >= t.of("attack")
                 || o.login >= t.of("login")
+                || o.auth >= t.of("auth")
                 || o.error >= t.of("error")
                 || o.burst >= t.of("burst")
         })
@@ -639,8 +755,12 @@ pub fn offenders(log: &str, t: Thresholds, rules: &Rules) -> Vec<Offender> {
         })
         .collect();
     out.sort_by(|a, b| {
-        (b.webshell, b.attack, b.login, b.error, b.burst)
-            .cmp(&(a.webshell, a.attack, a.login, a.error, a.burst))
+        (
+            b.webshell, b.honeypot, b.attack, b.login, b.auth, b.error, b.burst,
+        )
+            .cmp(&(
+                a.webshell, a.honeypot, a.attack, a.login, a.auth, a.error, a.burst,
+            ))
             .then(a.ip.cmp(&b.ip))
     });
     out
@@ -674,6 +794,9 @@ pub fn run(
             for s in &o.shells {
                 println!("    CRITICAL {s}");
             }
+            for h in &o.honeypots {
+                println!("    HONEYPOT {h}");
+            }
             for s in &o.samples {
                 println!("    {s}");
             }
@@ -693,7 +816,11 @@ pub fn run(
     let mut code = u8::from(!found.is_empty());
     if !found.is_empty() {
         for o in &found {
-            let sev = if o.webshell > 0 { "critical" } else { "high" };
+            let sev = if o.webshell > 0 || o.honeypot > 0 {
+                "critical"
+            } else {
+                "high"
+            };
             notify::send(
                 webhook,
                 "web-watch",
@@ -756,6 +883,9 @@ pub fn follow(
                     let p = sample(&norm_path(&r.target));
                     eprintln!("CRITICAL  {p}: {SHELL_ADVICE}");
                     format!("web: CRITICAL live web shell {p} answered {}", r.status)
+                } else if k == Kind::Honeypot {
+                    let p = sample(&norm_path(&r.target));
+                    format!("web: CRITICAL honeypot path {p} touched")
                 } else {
                     format!(
                         "web: {n} {bucket} requests in {secs}s (last: {} {})",
@@ -790,12 +920,7 @@ mod tests {
         Rules::new(vec![], vec![])
     }
 
-    const T: Thresholds = Thresholds {
-        attack: 3,
-        login: 10,
-        error: 50,
-        burst: 50,
-    };
+    const T: Thresholds = Thresholds::DEFAULT;
 
     fn kinds(req: &str, status: u16, ua: &str) -> Vec<Kind> {
         let l = line("203.0.113.9", req, status, ua);
@@ -864,7 +989,7 @@ mod tests {
         );
         assert_eq!(
             kinds("GET /app/.git/config HTTP/1.1", 403, "x"),
-            vec![Kind::Probe]
+            vec![Kind::Probe, Kind::AuthError]
         );
         assert_eq!(
             kinds("GET / HTTP/1.1", 200, "sqlmap/1.8"),

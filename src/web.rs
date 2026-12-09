@@ -50,12 +50,7 @@ const BODY_MAX: usize = 16 * 1024;
 const LOGIN_FAILS: usize = 10;
 
 /// Same defaults as `web-watch` and `ssh-watch`.
-const WEB_T: webwatch::Thresholds = webwatch::Thresholds {
-    attack: 3,
-    login: 10,
-    error: 50,
-    burst: 50,
-};
+const WEB_T: webwatch::Thresholds = webwatch::Thresholds::DEFAULT;
 const SSH_THRESHOLD: usize = 5;
 
 #[derive(Args, Debug, Clone)]

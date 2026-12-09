@@ -615,6 +615,48 @@ pub fn signal_processes(
     Ok(if failed > 0 { 3 } else { 0 })
 }
 
+/// Stops or kills arbitrary `(pid, reason)` targets (e.g. suspicious child
+/// processes spotted by `proc-watch`), enforcing PID 1 / self / parent guards
+/// and recording every action in the audit log.
+pub fn signal_pids(
+    proc_root: &Path,
+    targets: &[(u32, String)],
+    signal: Signal,
+    opts: &Opts,
+    runner: &mut dyn Runner,
+) -> Result<u8> {
+    let me = std::process::id();
+    let parent = parent_pid(proc_root, me);
+    let actions: Vec<Action> = targets
+        .iter()
+        .filter(|(pid, _)| *pid > 1 && *pid != me && Some(*pid) != parent)
+        .map(|(pid, reason)| Action {
+            kind: if signal == Signal::Stop {
+                "freeze"
+            } else {
+                "kill"
+            },
+            target: pid.to_string(),
+            reason: reason.clone(),
+            argv: vec![
+                "kill".into(),
+                format!("-{}", signal.name()),
+                pid.to_string(),
+            ],
+            undo: match signal {
+                Signal::Stop => format!("kill -CONT {pid}"),
+                Signal::Kill => "none (process ended)".into(),
+            },
+        })
+        .collect();
+    if actions.is_empty() {
+        return Ok(0);
+    }
+    let mut audit = Audit::open(&opts.audit_log, opts.dry_run)?;
+    let failed = execute(&actions, opts.dry_run, &mut audit, runner);
+    Ok(if failed > 0 { 3 } else { 0 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,6 +770,43 @@ mod tests {
         let mut raw = cmdline.join("\0").into_bytes();
         raw.push(0);
         fs::write(d.join("cmdline"), raw).unwrap();
+    }
+
+    #[test]
+    fn signal_pids_skips_protected_and_logs_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = dir.path().join("proc");
+        let me = std::process::id();
+        fs::create_dir_all(proc.join(me.to_string())).unwrap();
+        fs::write(
+            proc.join(me.to_string()).join("stat"),
+            format!(
+                "{me} (redguard) S 999 1 1
+"
+            ),
+        )
+        .unwrap();
+
+        let o = opts(dir.path(), &[], false);
+        let mut r = Fake::default();
+        let code = signal_pids(
+            &proc,
+            &[
+                (1, "init".into()),
+                (me, "self".into()),
+                (999, "parent".into()),
+                (4242, "nginx spawned bash".into()),
+            ],
+            Signal::Stop,
+            &o,
+            &mut r,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(r.ran, vec!["kill -STOP 4242"]);
+        let log = fs::read_to_string(&o.audit_log).unwrap();
+        assert!(log.contains("\"target\":\"4242\""));
+        assert!(log.contains("\"undo\":\"kill -CONT 4242\""));
     }
 
     #[cfg(unix)]
