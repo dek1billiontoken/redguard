@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod ci;
+mod correlate;
 mod doctor;
 mod enforce;
 mod fim;
@@ -272,6 +273,17 @@ enum Cmd {
         json: bool,
         #[command(flatten)]
         enforce: enforce::Opts,
+    },
+    /// Correlate JSONL alerts across proxy, web-watch, ssh-watch, proc-watch, fim, and self-check into multi-stage incidents.
+    Correlate {
+        /// One or more JSONL / audit log files to correlate.
+        #[arg(required = true, value_name = "FILE")]
+        inputs: Vec<PathBuf>,
+        /// Optional HTTP/HTTPS webhook URL for correlated incident alerts.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Verify redguard's own binary integrity (SHA-256) and file permissions.
     SelfCheck {
@@ -603,6 +615,11 @@ fn main() -> ExitCode {
             };
             proxy::serve(cfg, rules)
         }
+        Cmd::Correlate {
+            inputs,
+            webhook,
+            json,
+        } => correlate::run(&inputs, json, webhook.as_deref()),
         Cmd::SelfCheck {
             configs,
             expect_sha256,
