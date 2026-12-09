@@ -12,6 +12,8 @@ mod enforce;
 mod fim;
 mod follow;
 mod hook;
+mod hub;
+mod kernel;
 mod lockfile;
 mod notify;
 mod pkg;
@@ -288,6 +290,31 @@ enum Cmd {
         webhook: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Linux kernel event sensor: monitor tracefs (sched_process_exec) or auditd EXECVE events.
+    KernelWatch {
+        /// Kernel telemetry stream or audit log path (e.g. /sys/kernel/tracing/trace_pipe or /var/log/audit/audit.log).
+        #[arg(long, default_value = "/var/log/audit/audit.log")]
+        source: PathBuf,
+        #[arg(long)]
+        json: bool,
+        /// With --enforce: stop (SIGSTOP) or kill (SIGKILL).
+        #[arg(long, value_enum, default_value = "stop")]
+        signal: enforce::Signal,
+        /// Optional HTTP/HTTPS webhook URL for kernel alerts.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
+        #[command(flatten)]
+        enforce: enforce::Opts,
+    },
+    /// Enterprise central management hub: collect alerts from multiple redguard agents and correlate incidents.
+    Hub {
+        /// Local address to bind the hub API on (e.g. 127.0.0.1:8790).
+        #[arg(long, default_value = "127.0.0.1:8790")]
+        listen: String,
+        /// Bearer token required for agent ingestion and queries (or REDGUARD_HUB_TOKEN).
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
     },
     /// Verify redguard's own binary integrity (SHA-256) and file permissions.
     SelfCheck {
@@ -626,6 +653,19 @@ fn main() -> ExitCode {
             webhook,
             json,
         } => correlate::run(&inputs, json, webhook.as_deref()),
+        Cmd::KernelWatch {
+            source,
+            json,
+            signal,
+            webhook,
+            enforce,
+        } => kernel::run(&source, json, signal, &enforce, webhook.as_deref()),
+        Cmd::Hub { listen, token } => {
+            let tok = token
+                .or_else(|| std::env::var("REDGUARD_HUB_TOKEN").ok())
+                .unwrap_or_default();
+            hub::serve(&listen, &tok)
+        }
         Cmd::SelfCheck {
             configs,
             expect_sha256,
