@@ -11,6 +11,7 @@ mod hook;
 mod lockfile;
 mod notify;
 mod pkg;
+mod procwatch;
 mod sshwatch;
 mod supply;
 mod web;
@@ -36,6 +37,32 @@ enum Cmd {
     Hook {
         #[command(subcommand)]
         action: HookAction,
+    },
+    /// Detect web/app servers spawning suspicious child processes (sh, bash,
+    /// curl, wget, nc, interpreters) from RCE or web shells.
+    ProcWatch {
+        /// Extra parent process names to monitor beyond the built-in web/app list (repeatable).
+        #[arg(long = "parent", value_name = "NAME")]
+        parents: Vec<String>,
+        /// Command-line substring to allowlist (repeatable, case-insensitive).
+        #[arg(long = "allow-cmd", value_name = "TEXT")]
+        allow_cmds: Vec<String>,
+        #[arg(long)]
+        json: bool,
+        /// Watch /proc continuously instead of a single scan.
+        #[arg(long)]
+        follow: bool,
+        /// Poll interval in milliseconds when using --follow.
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+        /// With --enforce: stop (freeze, reversible) or kill.
+        #[arg(long, value_enum, default_value = "stop")]
+        signal: enforce::Signal,
+        /// Optional HTTP/HTTPS webhook URL (Slack, Discord, or generic JSON) for alerts.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
+        #[command(flatten)]
+        enforce: enforce::Opts,
     },
     /// Check a package before installing it: known malware (OSV),
     /// look-alike names of popular packages, known vulnerabilities.
@@ -142,20 +169,27 @@ enum Cmd {
     WebWatch {
         #[arg(long, default_value = "/var/log/nginx/access.log")]
         log: PathBuf,
-        /// Attack requests (SQLi, XSS, traversal, injection, secret probes,
-        /// scanners) from one IP before it is reported.
-        #[arg(long, default_value_t = 3)]
-        threshold: usize,
-        /// POSTs to a login path from one IP before it is reported.
-        #[arg(long, default_value_t = 10)]
-        login_threshold: usize,
-        /// 400/404 responses to one IP before it is reported.
-        #[arg(long, default_value_t = 50)]
-        error_threshold: usize,
+        /// Attack requests (SQLi, XSS, traversal, injection, secret/API probes,
+        /// scanners) from one IP before it is reported (default: 3, or 1 with --strict-ai).
+        #[arg(long)]
+        threshold: Option<usize>,
+        /// POSTs to a login path from one IP before it is reported (default: 10, or 5 with --strict-ai).
+        #[arg(long)]
+        login_threshold: Option<usize>,
+        /// 401/403 responses (auth/IDOR/token probing) to one IP before it is reported (default: 20, or 10 with --strict-ai).
+        #[arg(long)]
+        auth_threshold: Option<usize>,
+        /// 400/404 responses to one IP before it is reported (default: 50, or 15 with --strict-ai).
+        #[arg(long)]
+        error_threshold: Option<usize>,
         /// Non-asset requests from one IP within 10 s before it is reported
-        /// (machine-speed attack tools).
-        #[arg(long, default_value_t = 50)]
-        burst_threshold: usize,
+        /// (machine-speed attack tools; default: 50, or 20 with --strict-ai).
+        #[arg(long)]
+        burst_threshold: Option<usize>,
+        /// Stricter preset tuned for autonomous AI attack agents such as ARTEX
+        /// (sets defaults to attack=1, login=5, auth=10, error=15, burst=20/10s).
+        #[arg(long)]
+        strict_ai: bool,
         /// Directory users upload into, where a script answering means a web
         /// shell (repeatable; default: /uploads/, /userfiles/,
         /// /sites/default/files/, /tmp/).
@@ -165,6 +199,10 @@ enum Cmd {
         /// /wp-login.php, /xmlrpc.php, /api/login and similar).
         #[arg(long = "login-path", value_name = "PATH")]
         login_paths: Vec<String>,
+        /// Decoy/honeypot path that triggers an immediate alert/ban on the first
+        /// request (repeatable, e.g. /swagger-internal.json).
+        #[arg(long = "honeypot-path", value_name = "PATH")]
+        honeypot_paths: Vec<String>,
         #[arg(long)]
         json: bool,
         /// Watch the log live and react to new lines within a second.
@@ -286,6 +324,25 @@ enum FimAction {
         #[command(flatten)]
         enforce: enforce::Opts,
     },
+    /// Continuously watch paths in the baseline for changes (--enforce:
+    /// freeze or kill processes running an added or modified file).
+    Watch {
+        #[arg(long, default_value = "redguard-fim.json")]
+        baseline: PathBuf,
+        /// Poll interval in milliseconds.
+        #[arg(long, default_value_t = 2000)]
+        interval_ms: u64,
+        #[arg(long)]
+        json: bool,
+        /// With --enforce: stop (freeze, reversible) or kill.
+        #[arg(long, value_enum, default_value = "stop")]
+        signal: enforce::Signal,
+        /// Optional HTTP/HTTPS webhook URL (Slack, Discord, or generic JSON) for alerts.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
+        #[command(flatten)]
+        enforce: enforce::Opts,
+    },
 }
 
 fn main() -> ExitCode {
@@ -341,6 +398,48 @@ fn main() -> ExitCode {
                     enforce,
                 },
         } => fim::check(&baseline, json, signal, &enforce, webhook.as_deref()),
+        Cmd::Fim {
+            action:
+                FimAction::Watch {
+                    baseline,
+                    interval_ms,
+                    json,
+                    signal,
+                    webhook,
+                    enforce,
+                },
+        } => fim::watch(
+            &baseline,
+            Duration::from_millis(interval_ms.max(100)),
+            json,
+            signal,
+            &enforce,
+            webhook.as_deref(),
+        ),
+        Cmd::ProcWatch {
+            parents,
+            allow_cmds,
+            json,
+            follow,
+            interval_ms,
+            signal,
+            webhook,
+            enforce,
+        } => {
+            let rules = procwatch::Rules::new(parents, allow_cmds);
+            if follow {
+                procwatch::follow(
+                    &rules,
+                    Duration::from_millis(interval_ms.max(50)),
+                    json,
+                    signal,
+                    &enforce,
+                    webhook.as_deref(),
+                )
+            } else {
+                procwatch::run(&rules, json, signal, &enforce, webhook.as_deref())
+            }
+        }
         Cmd::SshWatch {
             log,
             journal,
@@ -380,10 +479,13 @@ fn main() -> ExitCode {
             log,
             threshold,
             login_threshold,
+            auth_threshold,
             error_threshold,
             burst_threshold,
+            strict_ai,
             upload_dirs,
             login_paths,
+            honeypot_paths,
             json,
             follow,
             window,
@@ -391,12 +493,18 @@ fn main() -> ExitCode {
             webhook,
             enforce,
         } => {
-            let rules = webwatch::Rules::new(login_paths, upload_dirs);
+            let rules = webwatch::Rules::with_honeypots(login_paths, upload_dirs, honeypot_paths);
+            let base = if strict_ai {
+                webwatch::Thresholds::STRICT_AI
+            } else {
+                webwatch::Thresholds::DEFAULT
+            };
             let t = webwatch::Thresholds {
-                attack: threshold,
-                login: login_threshold,
-                error: error_threshold,
-                burst: burst_threshold,
+                attack: threshold.unwrap_or(base.attack),
+                login: login_threshold.unwrap_or(base.login),
+                auth: auth_threshold.unwrap_or(base.auth),
+                error: error_threshold.unwrap_or(base.error),
+                burst: burst_threshold.unwrap_or(base.burst),
             };
             if follow {
                 let w = Duration::from_secs(window.max(1));

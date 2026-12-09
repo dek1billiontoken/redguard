@@ -19,9 +19,10 @@ reddog finds what is already wrong. redguard stops new problems from getting in,
 | `redguard check-pkg <eco> <name>` | develop | before installing: known malware (OSV), look-alike names of popular packages, known CVEs, a release younger than 3 days | exit 1 on malware, a look-alike or a too-new release |
 | `redguard check-lock` | develop, CI | every version pinned in your lock files: known malware, known CVEs, releases younger than 3 days (npm, PyPI), packages that run install scripts | exit 1 on malware or a too-new release |
 | `redguard check-ci` | develop, CI | risky GitHub Actions workflows: `pull_request_target` running PR code, script injection from issue/PR text, unpinned actions, no `permissions:` | exit 1 on a HIGH finding (`--strict`: on warnings too) |
-| `redguard fim init` / `fim check` | run | file integrity: SHA-256, size and mode of watched files, then what changed | with `--enforce`: freezes (or kills) processes running an added/modified file |
+| `redguard fim init` / `fim check` / `fim watch` | run | file integrity: SHA-256, size and mode of watched files, one-shot or continuous (`watch`) | with `--enforce`: freezes (or kills) processes running an added/modified file |
+| `redguard proc-watch` | run | `/proc` child-process guard: web/app servers spawning `sh`, `bash`, `curl`, `wget`, `nc`, or interpreters | with `--enforce`: freezes (`SIGSTOP`) or kills the spawned child PID |
 | `redguard ssh-watch` | run | repeated failed SSH logins per IP from an auth log | with `--enforce`: bans the IPs through fail2ban |
-| `redguard web-watch` | run | attacks on a website from an nginx/Apache access log: live web shells, SQL injection, XSS, path traversal, command injection, Log4Shell, probes for `.env`/`.git`, scanners, login brute force, 404 floods, machine-speed bursts | with `--enforce`: bans the IPs through fail2ban |
+| `redguard web-watch` | run | attacks on a website from an nginx/Apache access log: live web shells, honeypot traps (`--honeypot-path`), SQLi, XSS, traversal, injection, Log4Shell, `.env`/`.git` & API recon probes, scanners/AI agents, login brute force, 401/403 & 404 floods, machine-speed bursts (`--strict-ai`) | with `--enforce`: bans the IPs through fail2ban |
 | `redguard webshell-scan <web root>` | run | web shells on disk: request input run as code or commands, obfuscated eval, reverse shells, scripts in upload directories, PHP hidden in images, `.htaccess` that makes files run as PHP | no, exit 1 when found |
 | `redguard doctor` | run | the host itself: SSH root and password logins, fail2ban and its jails, a default-deny firewall, automatic security updates, databases and admin ports open to the network | no, exit 1 on a HIGH finding; changes nothing |
 | `redguard web` | run | dashboard in the browser: who is banned and why, web and SSH attackers right now, the host check, every action taken; ban and unban with a click, in English or Thai | yes, through fail2ban, with the same safeguards |
@@ -198,6 +199,10 @@ sudo redguard ssh-watch --log /var/log/auth.log --enforce --allow 10.0.0.0/8
 sudo redguard fim check --baseline /var/lib/redguard/fim.json --enforce
 # ADDED     /usr/local/bin/backdoor
 # ENFORCED  kill -STOP 4242    # undo: kill -CONT 4242
+
+# Continuous file integrity watch + web/app child-process guard
+sudo redguard fim watch --baseline /var/lib/redguard/fim.json --enforce
+sudo redguard proc-watch --follow --enforce
 ```
 
 Safeguards:
@@ -212,13 +217,15 @@ Needs root and, for bans, fail2ban with the jail enabled.
 
 `web-watch` reports an IP when any of these is reached:
 
-| Signal | Default | Flag |
+| Signal | Default (`--strict-ai`) | Flag |
 | --- | --- | --- |
 | a script in an upload directory, or a known shell name, answers 2xx: a **live web shell** | 1 request | `--upload-dir` (default `/uploads/`, `/userfiles/`, `/sites/default/files/`, `/tmp/`) |
-| attack requests (patterns, secret probes, scanner user agents) | 3 | `--threshold` |
-| POSTs to a login path | 10 | `--login-threshold`, `--login-path /my/login` |
-| 400/404 responses | 50 | `--error-threshold` |
-| non-asset requests within 10 s (**burst**) | 50 | `--burst-threshold` |
+| a request to a **honeypot / decoy path** | 1 request | `--honeypot-path /swagger-internal.json` (repeatable) |
+| attack requests (patterns, secret/API recon probes, scanner/AI agent user agents) | 3 (`1`) | `--threshold` |
+| POSTs to a login path | 10 (`5`) | `--login-threshold`, `--login-path /my/login` |
+| 401/403 responses (auth/IDOR/token probing) | 20 (`10`) | `--auth-threshold` |
+| 400/404 responses | 50 (`15`) | `--error-threshold` |
+| non-asset requests within 10 s (**burst**) | 50 (`20`) | `--burst-threshold` |
 
 Query values named like `token`, `key`, `pass`, `session` are masked in what it prints.
 

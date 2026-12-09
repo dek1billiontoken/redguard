@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -211,6 +213,109 @@ pub fn check(
     Ok(code)
 }
 
+/// Evaluates one step of `fim watch`: compares `prev` against the current
+/// filesystem state under `roots`, reporting and enforcing any new changes.
+#[allow(clippy::too_many_arguments)]
+pub fn watch_step(
+    roots: &[PathBuf],
+    prev: &mut BTreeMap<String, Entry>,
+    baseline_label: &str,
+    json: bool,
+    signal: enforce::Signal,
+    opts: &enforce::Opts,
+    webhook: Option<&str>,
+    proc_root: &Path,
+    runner: &mut dyn enforce::Runner,
+) -> Result<Changes> {
+    let (now, unreadable) = snapshot(roots);
+    let mut c = diff(prev, &now);
+    c.unreadable = unreadable;
+    if !c.is_empty() {
+        if json {
+            println!("{}", serde_json::to_string(&c)?);
+        } else {
+            for f in &c.modified {
+                eprintln!("MODIFIED  {f}");
+            }
+            for f in &c.added {
+                eprintln!("ADDED     {f}");
+            }
+            for f in &c.removed {
+                eprintln!("REMOVED   {f}");
+            }
+        }
+        let reason = format!(
+            "{} modified, {} added, {} removed",
+            c.modified.len(),
+            c.added.len(),
+            c.removed.len()
+        );
+        notify::send(
+            webhook,
+            "fim-watch",
+            "high",
+            baseline_label,
+            &reason,
+            opts.enforce,
+            opts.dry_run,
+        );
+        if opts.enforce {
+            let changed: Vec<String> = c.added.iter().chain(&c.modified).cloned().collect();
+            enforce::signal_processes(proc_root, &changed, signal, opts, runner)?;
+        }
+        *prev = now;
+    }
+    Ok(c)
+}
+
+/// Continuously monitors paths recorded in `baseline`, reacting to file
+/// additions, modifications, or removals within `interval`.
+#[allow(clippy::too_many_arguments)]
+pub fn watch(
+    baseline: &Path,
+    interval: Duration,
+    json: bool,
+    signal: enforce::Signal,
+    opts: &enforce::Opts,
+    webhook: Option<&str>,
+) -> Result<u8> {
+    if let Some(u) = webhook {
+        notify::validate(u)?;
+    }
+    if opts.enforce {
+        enforce::preflight(opts)?;
+    }
+    let text = fs::read(baseline).with_context(|| {
+        format!(
+            "reading {} (create it with `redguard fim init`)",
+            baseline.display()
+        )
+    })?;
+    let b: Baseline = serde_json::from_slice(&text).context("parsing the baseline")?;
+    let label = baseline.display().to_string();
+    let mut state = b.files;
+    eprintln!(
+        "watching {} file(s) across {} root(s) every {}ms (Ctrl-C to stop)",
+        state.len(),
+        b.roots.len(),
+        interval.as_millis()
+    );
+    loop {
+        watch_step(
+            &b.roots,
+            &mut state,
+            &label,
+            json,
+            signal,
+            opts,
+            webhook,
+            Path::new("/proc"),
+            &mut enforce::System,
+        )?;
+        sleep(interval);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +360,88 @@ mod tests {
         assert_eq!(check(&base, true, sig, &o, None).unwrap(), 0);
         fs::write(watched.join("passwd"), "root:x:0:0\nevil:x:0:0").unwrap();
         assert_eq!(check(&base, true, sig, &o, None).unwrap(), 1);
+    }
+
+    struct NoopRunner;
+    impl enforce::Runner for NoopRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn watch_step_detects_new_changes_without_repeating() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("www");
+        fs::create_dir(&watched).unwrap();
+        fs::write(watched.join("index.html"), "ok").unwrap();
+        let roots = vec![watched.clone()];
+        let (mut state, _) = snapshot(&roots);
+        let o = enforce::Opts {
+            enforce: false,
+            dry_run: false,
+            allow: vec![],
+            audit_log: dir.path().join("audit.jsonl"),
+        };
+        let mut runner = NoopRunner;
+
+        // First drop: detected
+        fs::write(
+            watched.join("drop.sh"),
+            "#!/bin/sh
+id
+",
+        )
+        .unwrap();
+        let c1 = watch_step(
+            &roots,
+            &mut state,
+            "test",
+            false,
+            enforce::Signal::Stop,
+            &o,
+            None,
+            Path::new("/nonexistent"),
+            &mut runner,
+        )
+        .unwrap();
+        assert_eq!(c1.added.len(), 1);
+
+        // Second poll with no further edits: clean
+        let c2 = watch_step(
+            &roots,
+            &mut state,
+            "test",
+            false,
+            enforce::Signal::Stop,
+            &o,
+            None,
+            Path::new("/nonexistent"),
+            &mut runner,
+        )
+        .unwrap();
+        assert!(c2.is_empty());
+
+        // Modification: detected again
+        fs::write(
+            watched.join("drop.sh"),
+            "#!/bin/sh
+curl evil
+",
+        )
+        .unwrap();
+        let c3 = watch_step(
+            &roots,
+            &mut state,
+            "test",
+            false,
+            enforce::Signal::Stop,
+            &o,
+            None,
+            Path::new("/nonexistent"),
+            &mut runner,
+        )
+        .unwrap();
+        assert_eq!(c3.modified.len(), 1);
     }
 }

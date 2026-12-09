@@ -19,9 +19,10 @@ reddog หาสิ่งที่ผิดอยู่แล้ว ส่วน
 | `redguard check-pkg <eco> <ชื่อ>` | พัฒนา | ก่อนติดตั้งแพ็กเกจ เช็กมัลแวร์ (OSV) ชื่อเลียนแบบแพ็กเกจดัง CVE และเวอร์ชันที่เพิ่งออกไม่ถึง 3 วัน | exit 1 เมื่อเป็นมัลแวร์ ชื่อเลียนแบบ หรือเวอร์ชันใหม่เกินไป |
 | `redguard check-lock` | พัฒนา, CI | ทุกเวอร์ชันใน lock file: มัลแวร์ CVE เวอร์ชันที่ออกไม่ถึง 3 วัน (npm, PyPI) และแพ็กเกจที่รัน script ตอนติดตั้ง | exit 1 เมื่อเจอมัลแวร์หรือเวอร์ชันใหม่เกินไป |
 | `redguard check-ci` | พัฒนา, CI | workflow ของ GitHub Actions ที่เสี่ยง: `pull_request_target` ที่รันโค้ดจาก PR, script injection จากชื่อ issue/PR, action ที่ไม่ pin SHA, ไม่มี `permissions:` | exit 1 เมื่อเจอระดับ HIGH (`--strict`: เตือนก็ fail) |
-| `redguard fim init` / `fim check` | รันจริง | จด hash ของไฟล์สำคัญ แล้วตรวจว่ามีอะไรถูกแก้ เพิ่ม หรือลบ | ใส่ `--enforce`: หยุด (หรือ kill) process ที่รันไฟล์ที่ถูกเพิ่ม/แก้ |
+| `redguard fim init` / `fim check` / `fim watch` | รันจริง | จด hash ของไฟล์สำคัญ แล้วตรวจว่ามีอะไรถูกแก้ เพิ่ม หรือลบ (ตรวจรายครั้งหรือเฝ้าต่อเนื่องด้วย `watch`) | ใส่ `--enforce`: หยุด (หรือ kill) process ที่รันไฟล์ที่ถูกเพิ่ม/แก้ |
+| `redguard proc-watch` | รันจริง | เฝ้า `/proc` จับ web/app server ที่แตก child process รัน `sh`, `bash`, `curl`, `wget`, `nc` หรือ interpreter | ใส่ `--enforce`: แช่แข็ง (`SIGSTOP`) หรือ kill child PID ทันที |
 | `redguard ssh-watch` | รันจริง | นับการ login SSH ล้มเหลวต่อ IP จาก auth log | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
-| `redguard web-watch` | รันจริง | จับการโจมตีหน้าเว็บจาก access log ของ nginx/Apache: web shell ที่ทำงานอยู่, SQL injection, XSS, path traversal, command injection, Log4Shell, การหาไฟล์ `.env`/`.git`, เครื่องมือสแกน, การเดารหัสผ่านหน้า login, 404 ถี่ผิดปกติ, การยิงคำขอรัวด้วยความเร็วเครื่องจักร | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
+| `redguard web-watch` | รันจริง | จับการโจมตีหน้าเว็บจาก access log: web shell, path ลวง (`--honeypot-path`), SQLi, XSS, traversal, injection, Log4Shell, การหา `.env`/`.git`/API docs, เครื่องมือสแกน/AI agent, login brute force, 401/403 และ 404 ถี่ผิดปกติ, burst ความเร็วเครื่องจักร (`--strict-ai`) | ใส่ `--enforce`: แบน IP ผ่าน fail2ban |
 | `redguard webshell-scan <web root>` | รันจริง | หา web shell บนดิสก์: โค้ดที่รัน input จาก request, eval ที่ซ่อนโค้ด, reverse shell, script ในโฟลเดอร์อัปโหลด, PHP ที่ซ่อนในไฟล์รูป, `.htaccess` ที่ทำให้ไฟล์อื่นรันเป็น PHP | ไม่ แจ้งด้วย exit 1 |
 | `redguard ban` / `unban` / `bans` | รันจริง | แบนเอง ปลดแบน และดูรายการที่แบนอยู่พร้อมเหตุผล | ใช่ ผ่าน fail2ban |
 | `redguard doctor` | รันจริง | ตรวจความปลอดภัยของเครื่อง: SSH ที่ให้ root หรือรหัสผ่าน login ได้, fail2ban และ jail, firewall ที่บล็อกเป็นค่าเริ่มต้น, อัปเดตความปลอดภัยอัตโนมัติ, ฐานข้อมูลหรือพอร์ตผู้ดูแลที่เปิดออกเน็ต | ไม่แก้อะไร exit 1 เมื่อเจอระดับ HIGH |
@@ -70,7 +71,9 @@ sudo redguard web-watch --log /var/log/nginx/access.log --enforce
 sudo redguard fim check --baseline /var/lib/redguard/fim.json --enforce
 
 # เฝ้าแบบ real-time (ควรตั้งเป็น systemd service ดูตัวอย่างใน README.md)
-sudo redguard web-watch --log /var/log/nginx/access.log --follow --enforce
+sudo redguard web-watch --log /var/log/nginx/access.log --follow --enforce --strict-ai --honeypot-path /swagger-internal.json
+sudo redguard fim watch --baseline /var/lib/redguard/fim.json --enforce
+sudo redguard proc-watch --follow --enforce
 
 # หน้าเว็บ dashboard (เปิดจากเครื่องตัวเองผ่าน SSH tunnel)
 sudo redguard web
