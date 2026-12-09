@@ -6,6 +6,7 @@
 
 mod ci;
 mod correlate;
+mod crs;
 mod doctor;
 mod enforce;
 mod fim;
@@ -257,6 +258,9 @@ enum Cmd {
         /// Strip leaky upstream headers (Server, X-Powered-By, X-Debug-Build).
         #[arg(long)]
         strip_headers: bool,
+        /// OWASP CRS anomaly score threshold for blocking (default: 5).
+        #[arg(long, default_value_t = crs::DEFAULT_ANOMALY_THRESHOLD)]
+        anomaly_threshold: u32,
         /// Decoy/honeypot path that triggers an immediate block/alert on first hit (repeatable).
         #[arg(long = "honeypot-path", value_name = "PATH")]
         honeypot_paths: Vec<String>,
@@ -596,6 +600,7 @@ fn main() -> ExitCode {
             listen,
             upstream,
             strip_headers,
+            anomaly_threshold,
             honeypot_paths,
             honey_prompts,
             upload_dirs,
@@ -609,6 +614,7 @@ fn main() -> ExitCode {
                 listen,
                 upstream,
                 strip_headers,
+                anomaly_threshold,
                 json,
                 webhook,
                 enforce,

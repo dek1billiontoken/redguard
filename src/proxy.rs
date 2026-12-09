@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
-use crate::{enforce, notify, self_check, webwatch};
+use crate::{crs, enforce, notify, self_check, webwatch};
 
 const MAX_INSPECT_BODY_BYTES: usize = 512 * 1024;
 
@@ -51,6 +51,7 @@ pub struct Config {
     pub listen: String,
     pub upstream: String,
     pub strip_headers: bool,
+    pub anomaly_threshold: u32,
     pub json: bool,
     pub webhook: Option<String>,
     pub enforce: enforce::Opts,
@@ -62,6 +63,8 @@ pub struct ProxyEvent {
     pub method: String,
     pub target: String,
     pub reasons: Vec<String>,
+    pub crs_score: u32,
+    pub crs_rule_ids: Vec<u32>,
     pub blocked: bool,
 }
 
@@ -264,14 +267,23 @@ fn handle_one(
         .take(MAX_INSPECT_BODY_BYTES as u64)
         .read_to_end(&mut body);
 
-    let reasons = inspect_request(client_ip, method.as_str(), &target, &ua, &body, rules);
-    if !reasons.is_empty() {
+    let mut reasons = inspect_request(client_ip, method.as_str(), &target, &ua, &body, rules);
+    let crs_eval = crs::evaluate(&target, &ua, &body, cfg.anomaly_threshold);
+    for m in &crs_eval.matches {
+        let tag = format!("CRS-{}:{}", m.rule_id, m.category);
+        if !reasons.contains(&tag) {
+            reasons.push(tag);
+        }
+    }
+    if !reasons.is_empty() || crs_eval.exceeded {
         let blocked = cfg.enforce.enforce && !cfg.enforce.dry_run;
         let event = ProxyEvent {
             client_ip: client_ip.to_string(),
             method: method.as_str().to_string(),
             target: target.clone(),
             reasons: reasons.clone(),
+            crs_score: crs_eval.total_score,
+            crs_rule_ids: crs_eval.matches.iter().map(|m| m.rule_id).collect(),
             blocked,
         };
         if cfg.json {
@@ -309,6 +321,8 @@ fn handle_one(
             let body_json = serde_json::json!({
                 "error": "blocked by redguard inline WAF",
                 "reasons": reasons,
+                "crs_score": crs_eval.total_score,
+                "crs_rule_ids": event.crs_rule_ids,
             })
             .to_string();
             let mut resp = Response::from_string(body_json).with_status_code(StatusCode(403));
@@ -476,6 +490,7 @@ mod tests {
             listen: proxy_addr.to_string(),
             upstream: format!("http://{upstream_addr}"),
             strip_headers: true,
+            anomaly_threshold: crs::DEFAULT_ANOMALY_THRESHOLD,
             json: false,
             webhook: None,
             enforce: enforce::Opts {
