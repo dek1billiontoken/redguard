@@ -40,9 +40,9 @@ sudo sh install.sh --enforce    # ban attackers through fail2ban
 
 - It downloads the static binary for your CPU from the latest release and checks it against the release's `SHA256SUMS`; nothing is installed on a mismatch. `--from-source` builds with cargo instead, `--version vX.Y.Z` picks a release.
 - The address you are connected from over SSH goes on the never-ban list, with every `--allow IP/CIDR` you give. Systemd services don't see your SSH session, so this is what keeps you from banning yourself.
-- Settings are in `/etc/redguard/redguard.env` (enforce or report, the allowlist, log paths). Run the installer again to upgrade: it keeps your settings and only changes what you pass (`--enforce`, `--report-only`, more `--allow`).
+- Settings are in `/etc/redguard/redguard.env` (enforce or report, the allowlist, optional `WEBHOOK`, optional `DASHBOARD_EXTRA`, log paths). Run the installer again to upgrade: it keeps your settings and only changes what you pass (`--enforce`, `--report-only`, `--webhook URL`, more `--allow`).
 - A file it didn't write (say a `redguard.local` jail you made from this README) is left alone. `--dry-run` shows what would change; `--uninstall` removes what it installed, keeping the audit log and the dashboard token.
-- `--with-fail2ban` installs fail2ban with apt-get or dnf if it is missing. A service is only set up for a log that exists: with no web server, there's no `redguard-web`; with journald only (no `/var/log/auth.log`), fail2ban's own `sshd` jail covers SSH.
+- `--with-fail2ban` installs fail2ban with apt-get or dnf if it is missing. With no web server access log, there's no `redguard-web`; on journald-only hosts (no `/var/log/auth.log` or `/var/log/secure`), `redguard-ssh` and `redguard-dashboard` automatically fall back to `--journal` when `journalctl` is available.
 
 On a developer machine, or anywhere else Rust runs:
 
@@ -50,7 +50,7 @@ On a developer machine, or anywhere else Rust runs:
 cargo install --git https://github.com/dek1billiontoken/redguard --locked
 ```
 
-The pre-commit hook needs [reddog](https://github.com/dek1billiontoken/reddog) on `PATH`. Without it the hook warns and lets the commit through (`--strict` blocks instead).
+The pre-commit hook runs built-in offline checks (`check-ci` on staged GitHub Actions workflows and offline lockfile warnings) on its own, and runs [reddog](https://github.com/dek1billiontoken/reddog) on `PATH` for code/secret scanning. Without `reddog`, code/secret scanning is skipped with a warning (`--strict` blocks instead), while built-in HIGH workflow findings still block.
 
 ## Develop: stop problems at the commit
 
@@ -70,7 +70,7 @@ redguard hook baseline          # writes .redguard/reddog-baseline.json (a reddo
 git add .redguard/reddog-baseline.json
 ```
 
-- Only the **staged** version of added or modified files is scanned, with reddog's built-in scanners and `--offline`: fast, nothing leaves the machine.
+- Only the **staged** version of added or modified files is checked, completely offline: built-in `check-ci` blocks on HIGH workflow risks, staged lockfiles warn on install scripts or unpinned requirements, and `reddog` runs its built-in code/secret scanners.
 - The repository's `reddog.toml` applies, so accepted risks (`[[suppress]]` with a reason and expiry) don't block.
 - `--fail-on critical|high|medium|low` (default `high`) in `.git/hooks/pre-commit` changes the bar. `git commit --no-verify` bypasses once.
 
@@ -294,7 +294,7 @@ Restart=always
 WantedBy=multi-user.target
 ```
 
-Make one for `ssh-watch --follow --enforce` too, then `sudo systemctl enable --now redguard-web`. The [installer](#install) writes these services for you, with your SSH address allowlisted.
+Make one for `ssh-watch --follow --enforce` (or `ssh-watch --journal --follow --enforce` on journald-only hosts) too, then `sudo systemctl enable --now redguard-web`. Pass `--webhook URL` (Slack, Discord, or generic JSON) to `web-watch`, `ssh-watch`, `fim check`, or `webshell-scan` to receive alerts immediately; `--dry-run` skips sending. The [installer](#install) writes these services for you, with your SSH address allowlisted.
 
 ### Layers
 
@@ -325,6 +325,7 @@ One page, refreshed every 15 seconds, in English or Thai, light or dark, and usa
 - **SSH login failures**: IPs with 5+ failed logins and the user names they tried. **Ban** goes into the `sshd` jail.
 - **Banned IPs** per jail, with redguard's reason and when; **Unban** is one click. **Ban an IP** by hand.
 - **Host check**: `doctor`'s findings with their fixes.
+- **File integrity (FIM) & Web shell scan** (optional): pass `--fim-baseline PATH` and/or `--web-root PATH` to include cached FIM and disk web-shell status panels.
 - **Recent actions**: everything redguard did (`--enforce`, `ban`, `unban`, the dashboard), from the audit log, with its undo command.
 
 **Reaching it.** It listens on `127.0.0.1` only. From your computer, the simplest way is an SSH tunnel: `ssh -L 8765:127.0.0.1:8765 you@server`, then open http://127.0.0.1:8765. For a permanent address, put it behind an HTTPS reverse proxy that only your own IPs can reach, and name the host:
@@ -374,7 +375,7 @@ WantedBy=multi-user.target
 - Ban and unban go through the same code as `redguard ban`: fail2ban only, the allowlist (plus the address you use the dashboard from, and behind a local proxy the client it names), and the audit log with the undo command. Bans are refused for jails not given with `--jail`. `--read-only` turns them off.
 - The token is never printed.
 
-Panels read the last 32 MB of `--access-log` (default `/var/log/nginx/access.log`) and `--auth-log` (default `/var/log/auth.log`). `--jail` (repeatable, default `redguard` and `sshd`) picks the jails shown.
+Panels read the last 32 MB of `--access-log` (default `/var/log/nginx/access.log`) and `--auth-log` (default `/var/log/auth.log`, or `--journal` for `systemd-journald`). `--jail` (repeatable, default `redguard` and `sshd`) picks the jails shown; `--login-path` and `--upload-dir` match `web-watch`'s custom rules; `--fim-baseline` and `--web-root` (repeatable) enable the FIM and web-shell panels (cached for 5 minutes or refreshed on demand).
 
 ## Exit codes
 
