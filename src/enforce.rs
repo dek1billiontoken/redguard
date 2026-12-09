@@ -772,7 +772,6 @@ mod tests {
         fs::write(d.join("cmdline"), raw).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn signal_pids_skips_protected_and_logs_audit() {
         let dir = tempfile::tempdir().unwrap();
@@ -810,6 +809,7 @@ mod tests {
         assert!(log.contains("\"undo\":\"kill -CONT 4242\""));
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_processes_running_changed_files() {
         let dir = tempfile::tempdir().unwrap();

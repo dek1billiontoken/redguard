@@ -355,10 +355,12 @@ mod tests {
             raw.push(0);
         }
         fs::write(p.join("cmdline"), raw).unwrap();
+        #[cfg(unix)]
         if let Some(target) = exe {
-            #[cfg(unix)]
             std::os::unix::fs::symlink(target, p.join("exe")).unwrap();
         }
+        #[cfg(not(unix))]
+        let _ = exe;
     }
 
     #[test]
