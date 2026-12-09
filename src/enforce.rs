@@ -662,6 +662,7 @@ pub fn verify_pid_identity(proc_root: &Path, target: &PidTarget) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum PidfdOutcome {
     Signaled,
     UnsupportedFallback,
