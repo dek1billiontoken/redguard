@@ -1,7 +1,12 @@
 //! Git pre-commit guard. The staged version of each added or modified file
-//! is copied to a temporary directory and scanned with `reddog` (built-in
-//! scanners only, offline), so the hook is fast, never sends anything out,
-//! and judges exactly what is about to be committed.
+//! is copied to a temporary directory and checked offline:
+//! - built-in `check-ci` on staged GitHub Actions workflows (HIGH blocks);
+//! - built-in offline `check-lock` warnings on staged lock files (install
+//!   scripts and unpinned entries);
+//! - `reddog` (built-in scanners only, offline) when installed.
+//!
+//! Because everything runs offline against the staged blobs, the hook is fast,
+//! never sends anything out, and judges exactly what is about to be committed.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,6 +14,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+
+use crate::{ci, lockfile};
 
 const HOOK: &str = "#!/bin/sh\n# Installed by redguard: blocks commits that add secrets or high findings.\n# Bypass once with: git commit --no-verify\nexec redguard hook run\n";
 
@@ -87,6 +94,93 @@ fn reddog_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+fn is_workflow(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    norm.starts_with(".github/workflows/") && (norm.ends_with(".yml") || norm.ends_with(".yaml"))
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct BuiltinResult {
+    ci_high: Vec<ci::Finding>,
+    ci_warn: Vec<ci::Finding>,
+    lock_warnings: Vec<String>,
+}
+
+/// Runs redguard's built-in offline checks (`check-ci` and offline lockfile
+/// inspection) on exported staged files under `src`.
+fn check_builtin(files: &[String], src: &Path) -> BuiltinResult {
+    let mut res = BuiltinResult::default();
+    for f in files {
+        if f.split('/').any(|c| c == "..") || Path::new(f).is_absolute() {
+            continue;
+        }
+        let p = src.join(f);
+        if !p.is_file() {
+            continue;
+        }
+        if is_workflow(f)
+            && let Ok(text) = fs::read_to_string(&p)
+        {
+            for finding in ci::check_workflow(f, &text) {
+                if finding.level == "HIGH" {
+                    res.ci_high.push(finding);
+                } else {
+                    res.ci_warn.push(finding);
+                }
+            }
+        }
+        if lockfile::is_known(&p)
+            && let Ok(parsed) = lockfile::parse_file(&p)
+        {
+            let scripts: Vec<String> = parsed
+                .deps
+                .iter()
+                .filter(|d| d.install_script)
+                .map(|d| format!("{}@{}", d.name, d.version))
+                .collect();
+            if !scripts.is_empty() {
+                res.lock_warnings.push(format!(
+                    "{f}: {} package(s) with install scripts (e.g. {})",
+                    scripts.len(),
+                    scripts
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !parsed.unpinned.is_empty() {
+                res.lock_warnings.push(format!(
+                    "{f}: {} unpinned requirement(s)",
+                    parsed.unpinned.len()
+                ));
+            }
+        }
+    }
+    res
+}
+
+fn report_builtin(res: &BuiltinResult) -> u8 {
+    for w in &res.ci_warn {
+        eprintln!("redguard: [warn] {}:{}: {}", w.file, w.line, w.message);
+    }
+    for w in &res.lock_warnings {
+        eprintln!(
+            "redguard: [warn] lockfile {w} (run `redguard check-lock` for full OSV/age check)"
+        );
+    }
+    if res.ci_high.is_empty() {
+        return 0;
+    }
+    eprintln!("redguard: commit blocked, staged workflow(s) add HIGH risk:");
+    for f in &res.ci_high {
+        eprintln!("  [HIGH] {}:{}: {}", f.file, f.line, f.message);
+    }
+    eprintln!("Fix these workflow issues, or bypass once: git commit --no-verify");
+    1
+}
+
 pub fn run(strict: bool, fail_on: &str, baseline: Option<&Path>) -> Result<u8> {
     if !matches!(fail_on, "critical" | "high" | "medium" | "low") {
         bail!("--fail-on must be critical, high, medium or low");
@@ -95,23 +189,28 @@ pub fn run(strict: bool, fail_on: &str, baseline: Option<&Path>) -> Result<u8> {
     if files.is_empty() {
         return Ok(0);
     }
-    if !reddog_available() {
-        eprintln!(
-            "redguard: reddog is not installed, staged changes were not scanned \
-             (install: https://github.com/dek1billiontoken/reddog)"
-        );
-        return Ok(if strict { 1 } else { 0 });
-    }
     let tmp = std::env::temp_dir().join(format!("redguard-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let src = tmp.join("src");
     fs::create_dir_all(&src)?;
-    let baseline = match baseline {
-        Some(b) => Some(b.to_path_buf()),
-        None => default_baseline().filter(|p| p.is_file()),
-    };
-    let result = scan(&files, &src, &tmp.join("out"), fail_on, baseline.as_deref())
-        .map(|summary| report(&summary, files.len()));
+    let result = (|| -> Result<u8> {
+        export_staged(&files, &src)?;
+        let builtin_code = report_builtin(&check_builtin(&files, &src));
+        if !reddog_available() {
+            eprintln!(
+                "redguard: reddog is not installed, code/secret scan skipped \
+                 (install: https://github.com/dek1billiontoken/reddog)"
+            );
+            return Ok(builtin_code.max(u8::from(strict)));
+        }
+        let baseline = match baseline {
+            Some(b) => Some(b.to_path_buf()),
+            None => default_baseline().filter(|p| p.is_file()),
+        };
+        let summary = run_reddog(&src, &tmp.join("out"), fail_on, baseline.as_deref())?;
+        let reddog_code = report(&summary, files.len());
+        Ok(builtin_code.max(reddog_code))
+    })();
     let _ = fs::remove_dir_all(&tmp);
     result
 }
@@ -146,7 +245,8 @@ pub fn baseline(output: Option<&Path>) -> Result<u8> {
     let src = tmp.join("src");
     fs::create_dir_all(&src)?;
     let result = (|| -> Result<u8> {
-        let summary = scan(&files, &src, &tmp.join("out"), "critical", None)?;
+        export_staged(&files, &src)?;
+        let summary = run_reddog(&src, &tmp.join("out"), "critical", None)?;
         let report = summary["reports"]
             .as_array()
             .into_iter()
@@ -170,14 +270,7 @@ pub fn baseline(output: Option<&Path>) -> Result<u8> {
     result
 }
 
-fn scan(
-    files: &[String],
-    src: &Path,
-    out: &Path,
-    fail_on: &str,
-    baseline: Option<&Path>,
-) -> Result<Value> {
-    export_staged(files, src)?;
+fn run_reddog(src: &Path, out: &Path, fail_on: &str, baseline: Option<&Path>) -> Result<Value> {
     let mut cmd = Command::new("reddog");
     cmd.args([
         "scan",
@@ -258,5 +351,32 @@ mod tests {
     fn hook_script_is_posix_and_calls_run() {
         assert!(HOOK.starts_with("#!/bin/sh\n"));
         assert!(HOOK.contains("redguard hook run"));
+    }
+
+    #[test]
+    fn builtin_checks_catch_workflow_high_and_lockfile_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf_dir = dir.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(
+            wf_dir.join("pr.yml"),
+            "on: pull_request_target\njobs:\n  t:\n    steps:\n      - run: echo ${{ github.event.pull_request.title }}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("requirements.txt"),
+            "flask\nrequests==2.32.0\n",
+        )
+        .unwrap();
+
+        let files = vec![
+            ".github/workflows/pr.yml".to_string(),
+            "requirements.txt".to_string(),
+        ];
+        let res = check_builtin(&files, dir.path());
+        assert!(!res.ci_high.is_empty(), "expected HIGH CI finding");
+        assert_eq!(report_builtin(&res), 1);
+        assert_eq!(res.lock_warnings.len(), 1);
+        assert!(res.lock_warnings[0].contains("unpinned"));
     }
 }

@@ -1,19 +1,21 @@
 //! Repeated failed SSH logins per source IP, read from an auth log
-//! (Debian/Ubuntu `/var/log/auth.log`, RHEL `/var/log/secure`, or
-//! `journalctl -u ssh` output saved to a file). Reports by default; with
+//! (Debian/Ubuntu `/var/log/auth.log`, RHEL `/var/log/secure`) or directly
+//! from `systemd-journald` (`--journal`). Reports by default; with
 //! `--enforce` the offenders are banned through fail2ban (see `enforce`).
 //! `--follow` watches the log live and reacts within a poll interval.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::net::IpAddr;
 use std::path::Path;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::{enforce, follow};
+use crate::{enforce, follow, notify};
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Offender {
@@ -65,51 +67,102 @@ pub fn offenders(log: &str, threshold: usize) -> Vec<Offender> {
     out
 }
 
+/// Reads recent ssh/sshd log lines from systemd-journald.
+pub fn read_journal() -> Result<String> {
+    let out = Command::new("journalctl")
+        .args(["-u", "ssh", "-u", "sshd", "--no-pager", "-n", "50000"])
+        .output()
+        .context("running journalctl (is systemd-journald installed?)")?;
+    if !out.status.success() {
+        bail!(
+            "journalctl failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Live mode: ban (or report) an IP the moment it reaches `threshold`
 /// failures within `window`.
+#[allow(clippy::too_many_arguments)]
 pub fn follow(
     log: &Path,
+    journal: bool,
     threshold: usize,
     window: Duration,
     json: bool,
     jail: &str,
     opts: &enforce::Opts,
+    webhook: Option<&str>,
 ) -> Result<u8> {
+    if let Some(u) = webhook {
+        notify::validate(u)?;
+    }
     if opts.enforce {
         enforce::preflight(opts)?;
     }
     let mut w = follow::Window::new(window);
     let secs = window.as_secs();
-    follow::run(log, |line, now| {
+    let mut handle = |line: &str, now: Instant| -> Result<()> {
         let Some((ip, _user)) = parse_line(line) else {
             return Ok(());
         };
         let n = w.hit(ip, "ssh", now);
         if n >= threshold && w.first_action(ip, now) {
             let reason = format!("{n} failed SSH logins in {secs}s");
-            follow::alert(ip, &reason, json, jail, opts)?;
+            follow::alert("ssh-watch", ip, &reason, json, jail, opts, webhook)?;
         }
         Ok(())
-    })
+    };
+    if journal {
+        let mut child = Command::new("journalctl")
+            .args(["-u", "ssh", "-u", "sshd", "-f", "-n", "0", "--no-pager"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("starting journalctl -f")?;
+        let stdout = child.stdout.take().context("capturing journalctl stdout")?;
+        eprintln!("following journald (ssh/sshd; new lines only; Ctrl-C to stop)");
+        for line in BufReader::new(stdout).lines() {
+            let line = line.context("reading journalctl output")?;
+            handle(&line, Instant::now())?;
+        }
+        let status = child.wait().context("waiting for journalctl")?;
+        if !status.success() {
+            bail!("journalctl exited with {status}");
+        }
+        Ok(0)
+    } else {
+        follow::run(log, handle)
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     log: &Path,
+    journal: bool,
     threshold: usize,
     json: bool,
     jail: &str,
     opts: &enforce::Opts,
+    webhook: Option<&str>,
 ) -> Result<u8> {
-    let bytes = fs::read(log).with_context(|| format!("reading {}", log.display()))?;
-    let text = String::from_utf8_lossy(&bytes);
+    if let Some(u) = webhook {
+        notify::validate(u)?;
+    }
+    let (source, text) = if journal {
+        ("journald (ssh/sshd)".to_string(), read_journal()?)
+    } else {
+        let bytes = fs::read(log).with_context(|| format!("reading {}", log.display()))?;
+        (
+            log.display().to_string(),
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    };
     let found = offenders(&text, threshold.max(1));
     if json {
         println!("{}", serde_json::to_string_pretty(&found)?);
     } else if found.is_empty() {
-        println!(
-            "no IP with {threshold}+ failed SSH logins in {}",
-            log.display()
-        );
+        println!("no IP with {threshold}+ failed SSH logins in {source}");
     } else {
         for o in &found {
             println!(
@@ -130,6 +183,19 @@ pub fn run(
         }
     }
     let mut code = u8::from(!found.is_empty());
+    if !found.is_empty() {
+        for o in &found {
+            notify::send(
+                webhook,
+                "ssh-watch",
+                "high",
+                &o.ip,
+                &format!("{} failed SSH logins", o.failures),
+                opts.enforce,
+                opts.dry_run,
+            );
+        }
+    }
     if opts.enforce && !found.is_empty() {
         let list: Vec<(String, String)> = found
             .iter()
@@ -169,6 +235,15 @@ Dec  8 01:00:07 web sshd[106]: Failed password for root from not-an-ip port 1 ss
             "not sshd"
         );
         assert!(parse_line(LOG.lines().nth(6).unwrap()).is_none(), "bad ip");
+    }
+
+    #[test]
+    fn parses_journalctl_lines() {
+        let jline = "Dec 09 09:00:01 srv sshd-session[4210]: Failed password for invalid user deploy from 198.51.100.42 port 55112 ssh2";
+        assert_eq!(
+            parse_line(jline),
+            Some(("198.51.100.42".parse().unwrap(), "deploy".into()))
+        );
     }
 
     #[test]

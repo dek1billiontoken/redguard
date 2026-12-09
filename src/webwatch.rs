@@ -25,7 +25,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::{enforce, follow};
+use crate::{enforce, follow, notify};
 
 #[derive(Debug, PartialEq)]
 pub struct Req {
@@ -656,7 +656,11 @@ pub fn run(
     json: bool,
     jail: &str,
     opts: &enforce::Opts,
+    webhook: Option<&str>,
 ) -> Result<u8> {
+    if let Some(u) = webhook {
+        notify::validate(u)?;
+    }
     let bytes = fs::read(log).with_context(|| format!("reading {}", log.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     let found = offenders(&text, t, rules);
@@ -687,6 +691,20 @@ pub fn run(
         }
     }
     let mut code = u8::from(!found.is_empty());
+    if !found.is_empty() {
+        for o in &found {
+            let sev = if o.webshell > 0 { "critical" } else { "high" };
+            notify::send(
+                webhook,
+                "web-watch",
+                sev,
+                &o.ip,
+                &format!("web: {}", o.reason(t)),
+                opts.enforce,
+                opts.dry_run,
+            );
+        }
+    }
     if opts.enforce && !found.is_empty() {
         let list: Vec<(String, String)> = found
             .iter()
@@ -699,6 +717,7 @@ pub fn run(
 
 /// Live mode: act on an IP the moment one of its counters reaches its
 /// threshold within `window`.
+#[allow(clippy::too_many_arguments)]
 pub fn follow(
     log: &Path,
     t: Thresholds,
@@ -707,7 +726,11 @@ pub fn follow(
     json: bool,
     jail: &str,
     opts: &enforce::Opts,
+    webhook: Option<&str>,
 ) -> Result<u8> {
+    if let Some(u) = webhook {
+        notify::validate(u)?;
+    }
     if opts.enforce {
         enforce::preflight(opts)?;
     }
@@ -740,7 +763,7 @@ pub fn follow(
                         sample(&r.target)
                     )
                 };
-                follow::alert(r.ip, &reason, json, jail, opts)?;
+                follow::alert("web-watch", r.ip, &reason, json, jail, opts, webhook)?;
                 return Ok(());
             }
         }
@@ -748,7 +771,7 @@ pub fn follow(
             let n = bursts.hit(r.ip, "burst", now);
             if n >= t.of("burst") && w.first_action(r.ip, now) {
                 let reason = format!("web: burst of {n} requests in {BURST_SECS}s (machine speed)");
-                follow::alert(r.ip, &reason, json, jail, opts)?;
+                follow::alert("web-watch", r.ip, &reason, json, jail, opts, webhook)?;
             }
         }
         Ok(())

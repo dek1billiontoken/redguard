@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::enforce;
+use crate::{enforce, notify};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Entry {
@@ -31,14 +31,14 @@ pub struct Baseline {
 
 #[derive(Serialize, Default, Debug, PartialEq)]
 pub struct Changes {
-    added: Vec<String>,
-    removed: Vec<String>,
-    modified: Vec<String>,
-    unreadable: Vec<String>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub modified: Vec<String>,
+    pub unreadable: Vec<String>,
 }
 
 impl Changes {
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty() && self.modified.is_empty()
     }
 }
@@ -119,6 +119,21 @@ pub fn diff(old: &BTreeMap<String, Entry>, new: &BTreeMap<String, Entry>) -> Cha
     c
 }
 
+/// Reads `baseline`, hashes its recorded roots and returns `(recorded_count, changes)`.
+pub fn inspect_baseline(baseline: &Path) -> Result<(usize, Changes)> {
+    let text = fs::read(baseline).with_context(|| {
+        format!(
+            "reading {} (create it with `redguard fim init`)",
+            baseline.display()
+        )
+    })?;
+    let b: Baseline = serde_json::from_slice(&text).context("parsing the baseline")?;
+    let (now, unreadable) = snapshot(&b.roots);
+    let mut c = diff(&b.files, &now);
+    c.unreadable = unreadable;
+    Ok((b.files.len(), c))
+}
+
 pub fn init(baseline: &Path, paths: &[PathBuf]) -> Result<u8> {
     let roots: Vec<PathBuf> = paths
         .iter()
@@ -141,21 +156,16 @@ pub fn check(
     json: bool,
     signal: enforce::Signal,
     opts: &enforce::Opts,
+    webhook: Option<&str>,
 ) -> Result<u8> {
-    let text = fs::read(baseline).with_context(|| {
-        format!(
-            "reading {} (create it with `redguard fim init`)",
-            baseline.display()
-        )
-    })?;
-    let b: Baseline = serde_json::from_slice(&text).context("parsing the baseline")?;
-    let (now, unreadable) = snapshot(&b.roots);
-    let mut c = diff(&b.files, &now);
-    c.unreadable = unreadable;
+    if let Some(u) = webhook {
+        notify::validate(u)?;
+    }
+    let (recorded, c) = inspect_baseline(baseline)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&c)?);
     } else if c.is_empty() {
-        println!("no changes in {} file(s)", b.files.len());
+        println!("no changes in {recorded} file(s)");
     } else {
         for f in &c.modified {
             println!("MODIFIED  {f}");
@@ -171,6 +181,23 @@ pub fn check(
         eprintln!("unreadable: {u}");
     }
     let mut code = u8::from(!c.is_empty());
+    if !c.is_empty() {
+        let reason = format!(
+            "{} modified, {} added, {} removed",
+            c.modified.len(),
+            c.added.len(),
+            c.removed.len()
+        );
+        notify::send(
+            webhook,
+            "fim",
+            "high",
+            &baseline.display().to_string(),
+            &reason,
+            opts.enforce,
+            opts.dry_run,
+        );
+    }
     if opts.enforce && !c.is_empty() {
         let changed: Vec<String> = c.added.iter().chain(&c.modified).cloned().collect();
         code = code.max(enforce::signal_processes(
@@ -225,8 +252,8 @@ mod tests {
             audit_log: dir.path().join("audit.jsonl"),
         };
         let sig = enforce::Signal::Stop;
-        assert_eq!(check(&base, true, sig, &o).unwrap(), 0);
+        assert_eq!(check(&base, true, sig, &o, None).unwrap(), 0);
         fs::write(watched.join("passwd"), "root:x:0:0\nevil:x:0:0").unwrap();
-        assert_eq!(check(&base, true, sig, &o).unwrap(), 1);
+        assert_eq!(check(&base, true, sig, &o, None).unwrap(), 1);
     }
 }

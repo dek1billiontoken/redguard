@@ -44,6 +44,12 @@ pub const KNOWN: &[&str] = &[
 
 /// The lock files to read for `path`: the file itself, or the known ones
 /// (and `requirements*.txt`) directly inside a directory.
+/// True when `path`'s file name is a lock file `parse_file` understands.
+pub fn is_known(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    KNOWN.contains(&name) || (name.starts_with("requirements") && name.ends_with(".txt"))
+}
+
 pub fn find(path: &Path) -> Result<Vec<PathBuf>> {
     if path.is_file() {
         return Ok(vec![path.to_path_buf()]);

@@ -9,6 +9,7 @@ mod fim;
 mod follow;
 mod hook;
 mod lockfile;
+mod notify;
 mod pkg;
 mod sshwatch;
 mod supply;
@@ -112,6 +113,10 @@ enum Cmd {
     SshWatch {
         #[arg(long, default_value = "/var/log/auth.log")]
         log: PathBuf,
+        /// Read SSH logs from systemd-journald (`journalctl -u ssh -u sshd`)
+        /// instead of --log (for hosts without /var/log/auth.log).
+        #[arg(long)]
+        journal: bool,
         /// Failures from one IP before it is reported.
         #[arg(long, default_value_t = 5)]
         threshold: usize,
@@ -126,6 +131,9 @@ enum Cmd {
         /// fail2ban jail that --enforce bans into (its bantime sets expiry).
         #[arg(long, default_value = "sshd")]
         jail: String,
+        /// Optional HTTP/HTTPS webhook URL (Slack, Discord, or generic JSON) for alerts.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
         #[command(flatten)]
         enforce: enforce::Opts,
     },
@@ -169,6 +177,9 @@ enum Cmd {
         /// (see "fail2ban jail" in the README).
         #[arg(long, default_value = "redguard")]
         jail: String,
+        /// Optional HTTP/HTTPS webhook URL (Slack, Discord, or generic JSON) for alerts.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
         #[command(flatten)]
         enforce: enforce::Opts,
     },
@@ -183,6 +194,9 @@ enum Cmd {
         /// /sites/default/files/, /tmp/).
         #[arg(long = "upload-dir", value_name = "PATH")]
         upload_dirs: Vec<String>,
+        /// Optional HTTP/HTTPS webhook URL (Slack, Discord, or generic JSON) for alerts.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -266,6 +280,9 @@ enum FimAction {
         /// With --enforce: stop (freeze, reversible) or kill.
         #[arg(long, value_enum, default_value = "stop")]
         signal: enforce::Signal,
+        /// Optional HTTP/HTTPS webhook URL (Slack, Discord, or generic JSON) for alerts.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
         #[command(flatten)]
         enforce: enforce::Opts,
     },
@@ -320,23 +337,43 @@ fn main() -> ExitCode {
                     baseline,
                     json,
                     signal,
+                    webhook,
                     enforce,
                 },
-        } => fim::check(&baseline, json, signal, &enforce),
+        } => fim::check(&baseline, json, signal, &enforce, webhook.as_deref()),
         Cmd::SshWatch {
             log,
+            journal,
             threshold,
             json,
             follow,
             window,
             jail,
+            webhook,
             enforce,
         } => {
             if follow {
                 let w = Duration::from_secs(window.max(1));
-                sshwatch::follow(&log, threshold.max(1), w, json, &jail, &enforce)
+                sshwatch::follow(
+                    &log,
+                    journal,
+                    threshold.max(1),
+                    w,
+                    json,
+                    &jail,
+                    &enforce,
+                    webhook.as_deref(),
+                )
             } else {
-                sshwatch::run(&log, threshold, json, &jail, &enforce)
+                sshwatch::run(
+                    &log,
+                    journal,
+                    threshold,
+                    json,
+                    &jail,
+                    &enforce,
+                    webhook.as_deref(),
+                )
             }
         }
         Cmd::WebWatch {
@@ -351,6 +388,7 @@ fn main() -> ExitCode {
             follow,
             window,
             jail,
+            webhook,
             enforce,
         } => {
             let rules = webwatch::Rules::new(login_paths, upload_dirs);
@@ -362,16 +400,26 @@ fn main() -> ExitCode {
             };
             if follow {
                 let w = Duration::from_secs(window.max(1));
-                webwatch::follow(&log, t, &rules, w, json, &jail, &enforce)
+                webwatch::follow(
+                    &log,
+                    t,
+                    &rules,
+                    w,
+                    json,
+                    &jail,
+                    &enforce,
+                    webhook.as_deref(),
+                )
             } else {
-                webwatch::run(&log, t, &rules, json, &jail, &enforce)
+                webwatch::run(&log, t, &rules, json, &jail, &enforce, webhook.as_deref())
             }
         }
         Cmd::WebshellScan {
             paths,
             upload_dirs,
+            webhook,
             json,
-        } => webshell::run(&paths, &upload_dirs, json),
+        } => webshell::run(&paths, &upload_dirs, json, webhook.as_deref()),
         Cmd::Ban {
             ips,
             jail,

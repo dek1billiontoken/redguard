@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::enforce;
+use crate::{enforce, notify};
 
 pub const POLL: Duration = Duration::from_millis(250);
 
@@ -130,7 +130,15 @@ struct Alert<'a> {
 
 /// Reports one IP that crossed a threshold (a JSON line with `json`) and,
 /// with `--enforce`, bans it. A failed ban is printed and the watch goes on.
-pub fn alert(ip: IpAddr, reason: &str, json: bool, jail: &str, opts: &enforce::Opts) -> Result<()> {
+pub fn alert(
+    kind: &str,
+    ip: IpAddr,
+    reason: &str,
+    json: bool,
+    jail: &str,
+    opts: &enforce::Opts,
+    webhook: Option<&str>,
+) -> Result<()> {
     if json {
         let a = Alert {
             ip: ip.to_string(),
@@ -140,6 +148,20 @@ pub fn alert(ip: IpAddr, reason: &str, json: bool, jail: &str, opts: &enforce::O
     } else {
         println!("ALERT     {ip:<40} {reason}");
     }
+    let severity = if reason.contains("CRITICAL") {
+        "critical"
+    } else {
+        "high"
+    };
+    notify::send(
+        webhook,
+        kind,
+        severity,
+        &ip.to_string(),
+        reason,
+        opts.enforce,
+        opts.dry_run,
+    );
     if opts.enforce {
         let target = [(ip.to_string(), reason.to_string())];
         if let Err(e) = enforce::ban_ips(&target, jail, opts, &mut enforce::System) {
