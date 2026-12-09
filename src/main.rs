@@ -285,6 +285,9 @@ enum Cmd {
         /// One or more JSONL / audit log files to correlate.
         #[arg(required = true, value_name = "FILE")]
         inputs: Vec<PathBuf>,
+        /// Maximum time window in seconds for correlating signals from the same actor/host.
+        #[arg(long, default_value_t = correlate::DEFAULT_WINDOW_SECS)]
+        window_secs: u64,
         /// Optional HTTP/HTTPS webhook URL for correlated incident alerts.
         #[arg(long, value_name = "URL")]
         webhook: Option<String>,
@@ -312,9 +315,18 @@ enum Cmd {
         /// Local address to bind the hub API on (e.g. 127.0.0.1:8790).
         #[arg(long, default_value = "127.0.0.1:8790")]
         listen: String,
-        /// Bearer token required for agent ingestion and queries (or REDGUARD_HUB_TOKEN).
+        /// Admin bearer token for read queries and fallback ingestion (or REDGUARD_HUB_TOKEN).
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
+        /// Per-agent scoped bearer token in HOST=TOKEN format (repeatable; enforces host identity).
+        #[arg(long = "agent-token", value_name = "HOST=TOKEN")]
+        agent_tokens: Vec<String>,
+        /// Optional append-only JSONL state file for persisting ingested events across restarts.
+        #[arg(long, value_name = "PATH")]
+        state: Option<PathBuf>,
+        /// Correlation time window in seconds (default: 300).
+        #[arg(long, default_value_t = correlate::DEFAULT_WINDOW_SECS)]
+        window_secs: u64,
     },
     /// Verify redguard's own binary integrity (SHA-256) and file permissions.
     SelfCheck {
@@ -650,9 +662,10 @@ fn main() -> ExitCode {
         }
         Cmd::Correlate {
             inputs,
+            window_secs,
             webhook,
             json,
-        } => correlate::run(&inputs, json, webhook.as_deref()),
+        } => correlate::run(&inputs, window_secs, json, webhook.as_deref()),
         Cmd::KernelWatch {
             source,
             json,
@@ -660,11 +673,17 @@ fn main() -> ExitCode {
             webhook,
             enforce,
         } => kernel::run(&source, json, signal, &enforce, webhook.as_deref()),
-        Cmd::Hub { listen, token } => {
+        Cmd::Hub {
+            listen,
+            token,
+            agent_tokens,
+            state,
+            window_secs,
+        } => {
             let tok = token
                 .or_else(|| std::env::var("REDGUARD_HUB_TOKEN").ok())
                 .unwrap_or_default();
-            hub::serve(&listen, &tok)
+            hub::serve(&listen, &tok, &agent_tokens, state.as_deref(), window_secs)
         }
         Cmd::SelfCheck {
             configs,

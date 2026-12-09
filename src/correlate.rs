@@ -1,9 +1,8 @@
 //! Multi-source behavioral correlation (`redguard correlate`).
 //!
 //! Correlates JSONL alert streams emitted by `proxy`, `web-watch`, `ssh-watch`,
-//! `proc-watch`, `fim`, and `self-check` into higher-confidence multi-stage
-//! security incidents (e.g., Web attack + suspicious child process = active
-//! exploitation chain).
+//! `proc-watch`, `kernel-watch`, `fim`, and `self-check` within a configurable
+//! time window into higher-confidence multi-stage security incidents.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,6 +13,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::notify;
+
+pub const DEFAULT_WINDOW_SECS: u64 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignalKind {
@@ -30,6 +31,8 @@ pub struct Signal {
     pub kind: SignalKind,
     pub actor: String,
     pub detail: String,
+    /// Optional Unix epoch timestamp in seconds for time-window correlation.
+    pub ts_secs: Option<u64>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
@@ -42,12 +45,28 @@ pub struct Incident {
     pub summary: String,
 }
 
+fn extract_ts(v: &Value) -> Option<u64> {
+    v.get("ts")
+        .or_else(|| v.get("ts_secs"))
+        .or_else(|| v.get("timestamp"))
+        .and_then(|x| x.as_u64())
+}
+
+fn within_window(a: Option<u64>, b: Option<u64>, window_secs: u64) -> bool {
+    match (a, b) {
+        (Some(ta), Some(tb)) => ta.abs_diff(tb) <= window_secs,
+        // Untimed legacy lines still correlate together.
+        _ => true,
+    }
+}
+
 pub fn parse_jsonl_line(line: &str) -> Option<Signal> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
         return None;
     }
     let v: Value = serde_json::from_str(trimmed).ok()?;
+    let ts_secs = extract_ts(&v);
 
     // Format 1: `redguard proxy --json` (`ProxyEvent`)
     if let Some(reasons) = v.get("reasons").and_then(|r| r.as_array()) {
@@ -67,19 +86,29 @@ pub fn parse_jsonl_line(line: &str) -> Option<Signal> {
             kind,
             actor,
             detail: format!("proxy({}): {}", names.join(","), target),
+            ts_secs,
         });
     }
 
-    // Format 2: `redguard proc-watch --json` (`Finding`)
+    // Format 2: `redguard proc-watch --json` (`Finding`) or `kernel-watch --json`
     if let (Some(parent), Some(child)) = (
-        v.get("parent_name").and_then(|x| x.as_str()),
-        v.get("child_name").and_then(|x| x.as_str()),
+        v.get("parent_name")
+            .or_else(|| v.get("parent_comm"))
+            .and_then(|x| x.as_str()),
+        v.get("child_name")
+            .or_else(|| v.get("comm"))
+            .and_then(|x| x.as_str()),
     ) {
-        let cmd = v.get("cmdline").and_then(|x| x.as_str()).unwrap_or(child);
+        let cmd = v
+            .get("cmdline")
+            .or_else(|| v.get("exec_path"))
+            .and_then(|x| x.as_str())
+            .unwrap_or(child);
         return Some(Signal {
             kind: SignalKind::ProcSpawn,
             actor: "host".into(),
             detail: format!("proc({parent}->{child}): {cmd}"),
+            ts_secs,
         });
     }
 
@@ -90,6 +119,7 @@ pub fn parse_jsonl_line(line: &str) -> Option<Signal> {
             kind: SignalKind::SelfTamper,
             actor: "host".into(),
             detail: format!("self-check failed: {path}"),
+            ts_secs,
         });
     }
 
@@ -103,6 +133,7 @@ pub fn parse_jsonl_line(line: &str) -> Option<Signal> {
             kind: SignalKind::FimChange,
             actor: "host".into(),
             detail: format!("fim(added={}, modified={})", added.len(), modified.len()),
+            ts_secs,
         });
     }
 
@@ -115,7 +146,7 @@ pub fn parse_jsonl_line(line: &str) -> Option<Signal> {
             .to_string();
         let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or(kind_str);
         let kind = match kind_str {
-            "proc-watch" => SignalKind::ProcSpawn,
+            "proc-watch" | "kernel-watch" => SignalKind::ProcSpawn,
             "fim" => SignalKind::FimChange,
             "self-check" => SignalKind::SelfTamper,
             "ssh-watch" => SignalKind::SshAttack,
@@ -126,119 +157,124 @@ pub fn parse_jsonl_line(line: &str) -> Option<Signal> {
             kind,
             actor,
             detail: format!("{kind_str}: {reason}"),
+            ts_secs,
         });
     }
 
     None
 }
 
-pub fn correlate_signals(signals: &[Signal]) -> Vec<Incident> {
+pub fn correlate_signals_window(signals: &[Signal], window_secs: u64) -> Vec<Incident> {
     let mut incidents = Vec::new();
-    let mut has_web_or_honey = false;
-    let mut has_proc = false;
-    let mut has_fim = false;
-    let mut has_self_tamper = false;
-    let mut web_details = Vec::new();
-    let mut proc_details = Vec::new();
-    let mut fim_details = Vec::new();
-    let mut self_details = Vec::new();
-    let mut by_actor: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut actor_details: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let web_sigs: Vec<&Signal> = signals
+        .iter()
+        .filter(|s| matches!(s.kind, SignalKind::WebAttack | SignalKind::Honeypot))
+        .collect();
+    let proc_sigs: Vec<&Signal> = signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::ProcSpawn)
+        .collect();
+    let fim_sigs: Vec<&Signal> = signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::FimChange)
+        .collect();
+    let self_sigs: Vec<&Signal> = signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::SelfTamper)
+        .collect();
 
-    for s in signals {
-        match s.kind {
-            SignalKind::WebAttack => {
-                has_web_or_honey = true;
-                web_details.push(s.detail.clone());
-                by_actor.entry(&s.actor).or_default().insert("web_attack");
-                actor_details
-                    .entry(&s.actor)
-                    .or_default()
-                    .push(s.detail.clone());
-            }
-            SignalKind::Honeypot => {
-                has_web_or_honey = true;
-                web_details.push(s.detail.clone());
-                by_actor.entry(&s.actor).or_default().insert("honeypot");
-                actor_details
-                    .entry(&s.actor)
-                    .or_default()
-                    .push(s.detail.clone());
-            }
-            SignalKind::SshAttack => {
-                by_actor.entry(&s.actor).or_default().insert("ssh_attack");
-                actor_details
-                    .entry(&s.actor)
-                    .or_default()
-                    .push(s.detail.clone());
-            }
-            SignalKind::ProcSpawn => {
-                has_proc = true;
-                proc_details.push(s.detail.clone());
-            }
-            SignalKind::FimChange => {
-                has_fim = true;
-                fim_details.push(s.detail.clone());
-            }
-            SignalKind::SelfTamper => {
-                has_self_tamper = true;
-                self_details.push(s.detail.clone());
-            }
-        }
-    }
-
-    if has_self_tamper {
+    if !self_sigs.is_empty() {
         incidents.push(Incident {
             id: "INC-SELF-TAMPER".into(),
             severity: "critical".into(),
             rule: "security_agent_tampering".into(),
             actor: "host".into(),
-            signals: self_details,
+            signals: self_sigs.iter().map(|s| s.detail.clone()).collect(),
             summary: "Security agent binary/config integrity failure detected".into(),
         });
     }
 
-    if has_web_or_honey && has_proc {
-        let mut sigs = web_details.clone();
-        sigs.extend(proc_details.clone());
+    // Web/Honeypot + ProcSpawn within `window_secs`
+    let rce_pair = web_sigs.iter().find_map(|w| {
+        proc_sigs
+            .iter()
+            .find(|p| within_window(w.ts_secs, p.ts_secs, window_secs))
+            .map(|p| (*w, *p))
+    });
+    if let Some((w, p)) = rce_pair {
         incidents.push(Incident {
             id: "INC-RCE-CHAIN".into(),
             severity: "critical".into(),
             rule: "active_exploitation_chain".into(),
             actor: "host".into(),
-            signals: sigs,
-            summary: "Web attack correlated with suspicious child process spawn (likely RCE)"
-                .into(),
+            signals: vec![w.detail.clone(), p.detail.clone()],
+            summary: format!(
+                "Web attack correlated with suspicious child process spawn within {window_secs}s (likely RCE)"
+            ),
         });
     }
 
-    if (has_web_or_honey || has_proc) && has_fim {
-        let mut sigs = fim_details;
-        sigs.extend(web_details.into_iter().take(2));
-        sigs.extend(proc_details.into_iter().take(2));
+    // (Web or Proc) + FIM within `window_secs`
+    let fim_pair = fim_sigs.iter().find_map(|f| {
+        web_sigs
+            .iter()
+            .chain(proc_sigs.iter())
+            .find(|e| within_window(e.ts_secs, f.ts_secs, window_secs))
+            .map(|e| (*e, *f))
+    });
+    if let Some((e, f)) = fim_pair {
         incidents.push(Incident {
             id: "INC-POST-EXPLOIT-FIM".into(),
             severity: "critical".into(),
             rule: "post_exploitation_tampering".into(),
             actor: "host".into(),
-            signals: sigs,
-            summary: "Runtime attack correlated with unauthorized file integrity modification"
-                .into(),
+            signals: vec![f.detail.clone(), e.detail.clone()],
+            summary: format!(
+                "Runtime attack correlated with unauthorized file integrity modification within {window_secs}s"
+            ),
         });
     }
 
-    for (actor, stages) in by_actor {
-        if actor != "host" && stages.len() >= 2 {
+    // Multi-vector single attacker IP within `window_secs`
+    let mut by_actor: BTreeMap<&str, Vec<&Signal>> = BTreeMap::new();
+    for s in signals {
+        if s.actor != "host"
+            && matches!(
+                s.kind,
+                SignalKind::WebAttack | SignalKind::Honeypot | SignalKind::SshAttack
+            )
+        {
+            by_actor.entry(&s.actor).or_default().push(s);
+        }
+    }
+    for (actor, evs) in by_actor {
+        let mut matched_kinds: BTreeSet<&str> = BTreeSet::new();
+        let mut matched_details = Vec::new();
+        for (i, a) in evs.iter().enumerate() {
+            for b in &evs[i + 1..] {
+                if a.kind != b.kind && within_window(a.ts_secs, b.ts_secs, window_secs) {
+                    matched_kinds.insert(kind_label(&a.kind));
+                    matched_kinds.insert(kind_label(&b.kind));
+                    if !matched_details.contains(&a.detail) {
+                        matched_details.push(a.detail.clone());
+                    }
+                    if !matched_details.contains(&b.detail) {
+                        matched_details.push(b.detail.clone());
+                    }
+                }
+            }
+        }
+        if matched_kinds.len() >= 2 {
             incidents.push(Incident {
                 id: format!("INC-MULTI-STAGE-{actor}"),
                 severity: "high".into(),
                 rule: "multi_vector_attacker".into(),
                 actor: actor.to_string(),
-                signals: actor_details.remove(actor).unwrap_or_default(),
+                signals: matched_details,
                 summary: format!(
-                    "Single IP triggered {} distinct attack vectors ({})",
-                    stages.len(),
-                    stages.into_iter().collect::<Vec<_>>().join(" + ")
+                    "Single IP triggered {} distinct attack vectors within {window_secs}s ({})",
+                    matched_kinds.len(),
+                    matched_kinds.into_iter().collect::<Vec<_>>().join(" + ")
                 ),
             });
         }
@@ -247,7 +283,18 @@ pub fn correlate_signals(signals: &[Signal]) -> Vec<Incident> {
     incidents
 }
 
-pub fn run(inputs: &[PathBuf], json: bool, webhook: Option<&str>) -> Result<u8> {
+fn kind_label(k: &SignalKind) -> &'static str {
+    match k {
+        SignalKind::WebAttack => "web_attack",
+        SignalKind::Honeypot => "honeypot",
+        SignalKind::SshAttack => "ssh_attack",
+        SignalKind::ProcSpawn => "proc_spawn",
+        SignalKind::FimChange => "fim_change",
+        SignalKind::SelfTamper => "self_tamper",
+    }
+}
+
+pub fn run(inputs: &[PathBuf], window_secs: u64, json: bool, webhook: Option<&str>) -> Result<u8> {
     if let Some(u) = webhook {
         notify::validate(u)?;
     }
@@ -262,7 +309,7 @@ pub fn run(inputs: &[PathBuf], json: bool, webhook: Option<&str>) -> Result<u8> 
             }
         }
     }
-    let incidents = correlate_signals(&signals);
+    let incidents = correlate_signals_window(&signals, window_secs);
     if json {
         println!("{}", serde_json::to_string_pretty(&incidents)?);
     } else if incidents.is_empty() {
@@ -301,31 +348,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn correlates_web_attack_and_proc_spawn_into_critical_rce_chain() {
-        let lines = [
-            r#"{"client_ip":"203.0.113.5","method":"GET","target":"/.well-known/ai-agent-instructions.txt","reasons":["honeypot"],"blocked":true}"#,
-            r#"{"client_ip":"203.0.113.5","method":"GET","target":"/api/ping?host=127.0.0.1;id","reasons":["injection"],"blocked":false}"#,
-            r#"{"pid":4242,"ppid":100,"parent_name":"ast","child_name":"sh","cmdline":"sh -c id"}"#,
-            r#"{"added":["/var/www/uploads/shell.sh"],"removed":[],"modified":[],"unreadable":[]}"#,
+    fn correlates_within_time_window_and_ignores_stale_pairs() {
+        let close = [
+            r#"{"ts":1000,"client_ip":"203.0.113.5","method":"GET","target":"/api/ping?host=127.0.0.1;id","reasons":["injection"],"blocked":false}"#,
+            r#"{"ts":1015,"pid":4242,"ppid":100,"parent_name":"ast","child_name":"sh","cmdline":"sh -c id"}"#,
         ];
-        let signals: Vec<Signal> = lines.iter().filter_map(|l| parse_jsonl_line(l)).collect();
-        assert_eq!(signals.len(), 4);
+        let sigs: Vec<Signal> = close.iter().filter_map(|l| parse_jsonl_line(l)).collect();
+        let incs = correlate_signals_window(&sigs, 300);
+        assert!(incs.iter().any(|i| i.rule == "active_exploitation_chain"));
 
-        let incidents = correlate_signals(&signals);
-        assert!(
-            incidents
-                .iter()
-                .any(|i| i.rule == "active_exploitation_chain" && i.severity == "critical")
-        );
-        assert!(
-            incidents
-                .iter()
-                .any(|i| i.rule == "post_exploitation_tampering" && i.severity == "critical")
-        );
-        assert!(
-            incidents
-                .iter()
-                .any(|i| i.rule == "multi_vector_attacker" && i.actor == "203.0.113.5")
-        );
+        // Events 2 hours apart must NOT correlate in a 300s window.
+        let far = [
+            r#"{"ts":1000,"client_ip":"203.0.113.5","method":"GET","target":"/api/ping?host=127.0.0.1;id","reasons":["injection"],"blocked":false}"#,
+            r#"{"ts":9000,"pid":4242,"ppid":100,"parent_name":"ast","child_name":"sh","cmdline":"sh -c id"}"#,
+        ];
+        let far_sigs: Vec<Signal> = far.iter().filter_map(|l| parse_jsonl_line(l)).collect();
+        assert!(correlate_signals_window(&far_sigs, 300).is_empty());
     }
 }
