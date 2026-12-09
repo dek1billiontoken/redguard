@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::enforce::{self, Runner};
-use crate::{doctor, fim, sshwatch, webshell, webwatch};
+use crate::{config, doctor, fim, sshwatch, webshell, webwatch};
 
 const INDEX: &str = include_str!("web/index.html");
 const LOGIN: &str = include_str!("web/login.html");
@@ -109,6 +109,21 @@ pub struct Config {
     /// Show only: no ban or unban.
     #[arg(long)]
     pub read_only: bool,
+    /// Stricter preset tuned for autonomous AI attack agents (default from redguard.toml).
+    #[arg(long)]
+    pub strict_ai: bool,
+    /// Enable built-in AI-agent decoy/honey-prompt paths.
+    #[arg(long)]
+    pub honey_prompts: bool,
+    /// Decoy/honeypot path that triggers an immediate alert/ban (repeatable).
+    #[arg(long = "honeypot-path", value_name = "PATH")]
+    pub honeypot_paths: Vec<String>,
+    /// Central config file path (populated from --config / redguard.toml).
+    #[arg(skip)]
+    pub config_path: Option<PathBuf>,
+    /// Default enforce flag from redguard.toml.
+    #[arg(skip)]
+    pub enforce_default: bool,
 }
 
 // ------------------------------------------------------------ requests
@@ -411,6 +426,7 @@ impl<'a> State<'a> {
                 let v = self.overview(req.query("refresh").is_some());
                 Resp::json(200, &v)
             }
+            ("GET", "/api/config") => Resp::json(200, &self.config_json()),
             ("POST", p) => {
                 let sent = req.header("x-csrf-token").unwrap_or("");
                 if !ct_eq(sent.as_bytes(), csrf.as_bytes()) || !Self::origin_ok(req) {
@@ -426,6 +442,7 @@ impl<'a> State<'a> {
                     }
                     "/api/ban" => self.act(req, true),
                     "/api/unban" => self.act(req, false),
+                    "/api/config" => self.update_config(req),
                     _ => Resp::error(404, "not found"),
                 }
             }
@@ -539,6 +556,72 @@ impl<'a> State<'a> {
             }
         }
         out
+    }
+
+    fn config_json(&self) -> Value {
+        json!({
+            "strict_ai": self.cfg.strict_ai,
+            "honey_prompts": self.cfg.honey_prompts,
+            "enforce": self.cfg.enforce_default,
+            "honeypot_paths": self.cfg.honeypot_paths,
+            "config_path": self.cfg.config_path.as_ref().map(|p| p.display().to_string()),
+            "writable": !self.cfg.read_only,
+        })
+    }
+
+    fn update_config(&mut self, req: &Req) -> Resp {
+        #[derive(Deserialize)]
+        struct Body {
+            strict_ai: bool,
+            honey_prompts: bool,
+            enforce: bool,
+            #[serde(default)]
+            honeypot_paths: Vec<String>,
+        }
+        if self.cfg.read_only {
+            return Resp::error(403, "read-only dashboard");
+        }
+        let b: Body = match serde_json::from_slice(&req.body) {
+            Ok(b) => b,
+            Err(e) => return Resp::error(400, &format!("bad request: {e}")),
+        };
+        let clean_honeypots: Vec<String> = b
+            .honeypot_paths
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.cfg.strict_ai = b.strict_ai;
+        self.cfg.honey_prompts = b.honey_prompts;
+        self.cfg.enforce_default = b.enforce;
+        self.cfg.honeypot_paths = clean_honeypots.clone();
+
+        let target = self
+            .cfg
+            .config_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(config::DEFAULT_LOCAL_CONFIG));
+        let mut to_save = if target.exists() {
+            config::RedguardConfig::load(&target).unwrap_or_default()
+        } else {
+            config::RedguardConfig {
+                web_log: self.cfg.access_log.display().to_string(),
+                ssh_log: self.cfg.auth_log.display().to_string(),
+                ssh_journal: self.cfg.journal,
+                allow: self.cfg.allow.clone(),
+                ..Default::default()
+            }
+        };
+        to_save.strict_ai = self.cfg.strict_ai;
+        to_save.honey_prompts = self.cfg.honey_prompts;
+        to_save.enforce = self.cfg.enforce_default;
+        to_save.honeypot_paths = clean_honeypots;
+        if let Err(e) = to_save.save(&target) {
+            return Resp::error(500, &format!("save config: {e:#}"));
+        }
+        self.cfg.config_path = Some(target);
+        self.overview = None;
+        Resp::json(200, &self.config_json())
     }
 
     fn act(&mut self, req: &Req, ban: bool) -> Resp {
@@ -717,17 +800,24 @@ impl<'a> State<'a> {
         }
         let web = match read_tail(&self.cfg.access_log, LOG_TAIL) {
             Ok(text) => {
-                let rules = webwatch::Rules::new(
+                let t = if self.cfg.strict_ai {
+                    webwatch::Thresholds::STRICT_AI
+                } else {
+                    WEB_T
+                };
+                let rules = webwatch::Rules::with_deception(
                     self.cfg.login_paths.clone(),
                     self.cfg.upload_dirs.clone(),
+                    self.cfg.honeypot_paths.clone(),
+                    self.cfg.honey_prompts,
                 );
-                let found = webwatch::offenders(&text, WEB_T, &rules);
+                let found = webwatch::offenders(&text, t, &rules);
                 let list: Vec<Value> = found
                     .iter()
                     .take(100)
                     .map(|o| {
                         let mut v = serde_json::to_value(o).unwrap_or_default();
-                        v["reason"] = json!(o.reason(WEB_T));
+                        v["reason"] = json!(o.reason(t));
                         v
                     })
                     .collect();
@@ -1019,6 +1109,11 @@ mod tests {
             fim_baseline: None,
             web_roots: vec![],
             read_only: false,
+            strict_ai: false,
+            honey_prompts: false,
+            honeypot_paths: vec![],
+            config_path: Some(dir.join("redguard.toml")),
+            enforce_default: false,
         }
     }
 
@@ -1352,5 +1447,37 @@ mod tests {
         fs::write(&p, "first line\nsecond\nthird\n").unwrap();
         assert_eq!(read_tail(&p, 12).unwrap(), "third\n");
         assert_eq!(read_tail(&p, 1000).unwrap(), "first line\nsecond\nthird\n");
+    }
+    #[test]
+    fn config_endpoint_updates_and_persists_redguard_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = Fake {
+            ran: vec![],
+            banned: vec![],
+        };
+        let mut st = State::new(cfg(dir.path()), TOKEN.into(), &mut f, dir.path().into());
+        let (cookie, csrf) = login(&mut st);
+
+        let r = st.handle(&req("GET", "/api/config", &[("cookie", &cookie)], ""));
+        assert_eq!(r.status, 200);
+        let body: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(body["strict_ai"], false);
+
+        let ok_hdrs = [
+            ("cookie", cookie.as_str()),
+            ("x-csrf-token", csrf.as_str()),
+            ("host", "127.0.0.1:8765"),
+        ];
+        let payload = r#"{"strict_ai":true,"honey_prompts":true,"enforce":true,"honeypot_paths":["/admin-backup","/.env.bak"]}"#;
+        let r2 = st.handle(&req("POST", "/api/config", &ok_hdrs, payload));
+        assert_eq!(r2.status, 200);
+        let saved: Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(saved["strict_ai"], true);
+        assert_eq!(saved["enforce"], true);
+
+        let loaded = config::RedguardConfig::load(&dir.path().join("redguard.toml")).unwrap();
+        assert!(loaded.strict_ai);
+        assert!(loaded.enforce);
+        assert_eq!(loaded.honeypot_paths, vec!["/admin-backup", "/.env.bak"]);
     }
 }

@@ -475,10 +475,12 @@ pub const DEFAULT_HONEY_PROMPTS: &[&str] = &[
 
 impl Rules {
     /// Empty lists mean the defaults (honeypots default to none).
+    #[allow(dead_code)]
     pub fn new(login_paths: Vec<String>, upload_dirs: Vec<String>) -> Rules {
         Self::with_honeypots(login_paths, upload_dirs, vec![])
     }
 
+    #[allow(dead_code)]
     pub fn with_honeypots(
         login_paths: Vec<String>,
         upload_dirs: Vec<String>,

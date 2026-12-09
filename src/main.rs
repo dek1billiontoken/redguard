@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod ci;
+mod config;
 mod correlate;
 mod crs;
 mod doctor;
@@ -26,7 +27,7 @@ mod web;
 mod webshell;
 mod webwatch;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -35,12 +36,38 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Central config file (defaults to ./redguard.toml or /etc/redguard/redguard.toml if present).
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Detect local logs/services and generate a central redguard.toml config.
+    Init {
+        /// Where to write the config file (default: ./redguard.toml, or /etc/redguard/redguard.toml with --system).
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Write to /etc/redguard/redguard.toml instead of ./redguard.toml.
+        #[arg(long)]
+        system: bool,
+        /// Enable --strict-ai preset by default (recommended against AI agents).
+        #[arg(long, default_value_t = true)]
+        strict_ai: bool,
+        /// Enable --enforce by default in the generated config.
+        #[arg(long)]
+        enforce: bool,
+        /// Optional webhook URL for alerts.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
+        /// Overwrite an existing config file.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Git pre-commit guard: block commits that add secrets or high findings.
     Hook {
         #[command(subcommand)]
@@ -146,15 +173,15 @@ enum Cmd {
     /// Report IPs with repeated failed SSH logins in an auth log
     /// (--enforce: ban them through fail2ban).
     SshWatch {
-        #[arg(long, default_value = "/var/log/auth.log")]
-        log: PathBuf,
+        #[arg(long)]
+        log: Option<PathBuf>,
         /// Read SSH logs from systemd-journald (`journalctl -u ssh -u sshd`)
         /// instead of --log (for hosts without /var/log/auth.log).
         #[arg(long)]
         journal: bool,
-        /// Failures from one IP before it is reported.
-        #[arg(long, default_value_t = 5)]
-        threshold: usize,
+        /// Failures from one IP before it is reported (default: 5).
+        #[arg(long)]
+        threshold: Option<usize>,
         #[arg(long)]
         json: bool,
         /// Watch the log live and react to new lines within a second.
@@ -175,8 +202,8 @@ enum Cmd {
     /// Report IPs attacking a website, from an nginx/Apache access log
     /// (--enforce: ban them through fail2ban).
     WebWatch {
-        #[arg(long, default_value = "/var/log/nginx/access.log")]
-        log: PathBuf,
+        #[arg(long)]
+        log: Option<PathBuf>,
         /// Attack requests (SQLi, XSS, traversal, injection, secret/API probes,
         /// scanners) from one IP before it is reported (default: 3, or 1 with --strict-ai).
         #[arg(long)]
@@ -454,7 +481,77 @@ enum FimAction {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let loaded_cfg = match config::load_optional(cli.config.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("redguard: {e:#}");
+            return ExitCode::from(1);
+        }
+    };
+    let cfg_path = loaded_cfg.as_ref().map(|(p, _)| p.clone());
+    let cfg_val = loaded_cfg.as_ref().map(|(_, c)| c.clone());
     let r = match cli.cmd {
+        Cmd::Init {
+            out,
+            system,
+            strict_ai,
+            enforce,
+            webhook,
+            force,
+            json,
+        } => {
+            let target = out.unwrap_or_else(|| {
+                if system {
+                    PathBuf::from(config::DEFAULT_SYSTEM_CONFIG)
+                } else {
+                    PathBuf::from(config::DEFAULT_LOCAL_CONFIG)
+                }
+            });
+            match config::run_init(&target, strict_ai, enforce, force, webhook) {
+                Ok(rep) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    } else {
+                        println!("Created {}", rep.path);
+                        println!(
+                            "  web_log:   {} ({})",
+                            rep.web_log,
+                            if rep.web_log_found {
+                                "detected"
+                            } else {
+                                "default"
+                            }
+                        );
+                        println!(
+                            "  ssh:       {}",
+                            if rep.ssh_journal {
+                                "systemd-journald (detected)".to_string()
+                            } else {
+                                rep.ssh_log.clone()
+                            }
+                        );
+                        println!(
+                            "  web_root:  {} ({})",
+                            rep.web_root,
+                            if rep.web_root_found {
+                                "detected"
+                            } else {
+                                "default"
+                            }
+                        );
+                        println!(
+                            "  strict_ai: {}  |  enforce: {}",
+                            rep.strict_ai, rep.enforce
+                        );
+                        println!(
+                            "Next: run `redguard web-watch`, `redguard ssh-watch`, or `redguard web`"
+                        );
+                    }
+                    Ok(0)
+                }
+                Err(e) => Err(e),
+            }
+        }
         Cmd::Hook {
             action: HookAction::Install { force },
         } => hook::install(force),
@@ -483,7 +580,46 @@ fn main() -> ExitCode {
             json,
         } => ci::run(&paths, strict, json),
         Cmd::Doctor { strict, json } => doctor::run(&mut enforce::System, strict, json),
-        Cmd::Web(cfg) => web::serve(cfg),
+        Cmd::Web(mut wcfg) => {
+            wcfg.config_path = cfg_path.clone();
+            if let Some(ref c) = cfg_val {
+                if wcfg.access_log == Path::new("/var/log/nginx/access.log") {
+                    wcfg.access_log = PathBuf::from(&c.web_log);
+                }
+                if wcfg.auth_log == Path::new("/var/log/auth.log") {
+                    wcfg.auth_log = PathBuf::from(&c.ssh_log);
+                }
+                if !wcfg.journal {
+                    wcfg.journal = c.ssh_journal;
+                }
+                if !wcfg.strict_ai {
+                    wcfg.strict_ai = c.strict_ai;
+                }
+                if !wcfg.honey_prompts {
+                    wcfg.honey_prompts = c.honey_prompts;
+                }
+                if wcfg.honeypot_paths.is_empty() {
+                    wcfg.honeypot_paths = c.honeypot_paths.clone();
+                }
+                if wcfg.upload_dirs.is_empty() {
+                    wcfg.upload_dirs = c.upload_dirs.clone();
+                }
+                if wcfg.login_paths.is_empty() {
+                    wcfg.login_paths = c.login_paths.clone();
+                }
+                if wcfg.fim_baseline.is_none() && Path::new(&c.fim_baseline).exists() {
+                    wcfg.fim_baseline = Some(PathBuf::from(&c.fim_baseline));
+                }
+                if wcfg.web_roots.is_empty() && Path::new(&c.web_root).exists() {
+                    wcfg.web_roots = vec![PathBuf::from(&c.web_root)];
+                }
+                if wcfg.allow.is_empty() {
+                    wcfg.allow = c.allow.clone();
+                }
+                wcfg.enforce_default = c.enforce;
+            }
+            web::serve(wcfg)
+        }
         Cmd::CheckLock {
             paths,
             min_age,
@@ -558,6 +694,30 @@ fn main() -> ExitCode {
             webhook,
             enforce,
         } => {
+            let log = log.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.ssh_log))
+                    .unwrap_or_else(|| PathBuf::from("/var/log/auth.log"))
+            });
+            let journal = journal || cfg_val.as_ref().is_some_and(|c| c.ssh_journal);
+            let threshold =
+                threshold.unwrap_or_else(|| cfg_val.as_ref().map(|c| c.ssh_threshold).unwrap_or(5));
+            let webhook = webhook.or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.webhook.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            let mut enforce = enforce;
+            if let Some(ref c) = cfg_val {
+                if enforce.allow.is_empty() {
+                    enforce.allow = c.allow.clone();
+                }
+                if !enforce.enforce {
+                    enforce.enforce = c.enforce;
+                }
+            }
             if follow {
                 let w = Duration::from_secs(window.max(1));
                 sshwatch::follow(
@@ -601,6 +761,53 @@ fn main() -> ExitCode {
             webhook,
             enforce,
         } => {
+            let log = log.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.web_log))
+                    .unwrap_or_else(|| PathBuf::from("/var/log/nginx/access.log"))
+            });
+            let strict_ai = strict_ai || cfg_val.as_ref().is_some_and(|c| c.strict_ai);
+            let honey_prompts = honey_prompts || cfg_val.as_ref().is_some_and(|c| c.honey_prompts);
+            let honeypot_paths = if honeypot_paths.is_empty() {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.honeypot_paths.clone())
+                    .unwrap_or_default()
+            } else {
+                honeypot_paths
+            };
+            let upload_dirs = if upload_dirs.is_empty() {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.upload_dirs.clone())
+                    .unwrap_or_default()
+            } else {
+                upload_dirs
+            };
+            let login_paths = if login_paths.is_empty() {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.login_paths.clone())
+                    .unwrap_or_default()
+            } else {
+                login_paths
+            };
+            let webhook = webhook.or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.webhook.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            let mut enforce = enforce;
+            if let Some(ref c) = cfg_val {
+                if enforce.allow.is_empty() {
+                    enforce.allow = c.allow.clone();
+                }
+                if !enforce.enforce {
+                    enforce.enforce = c.enforce;
+                }
+            }
             let rules = webwatch::Rules::with_deception(
                 login_paths,
                 upload_dirs,
