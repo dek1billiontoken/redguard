@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/redguard.jpg" alt="redguard logo: a crimson watchdog emblem inside a dark obsidian shield" width="200">
+</p>
+
 <h1 align="center">redguard</h1>
 
 <p align="center">
