@@ -826,6 +826,7 @@ where
             continue;
         }
 
+        ensure_audit(&mut audit)?;
         let (outcome, detail) = pidfd_probe(proc_root, t, signal);
         match outcome {
             PidfdOutcome::Signaled => {
@@ -1362,5 +1363,46 @@ mod tests {
         assert_eq!(c_kill, 0);
         let status = child.wait().unwrap();
         assert!(!status.success(), "child should be terminated by SIGKILL");
+    }
+
+    #[test]
+    fn refuses_enforcement_if_audit_log_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = dir.path().join("proc");
+        fs::create_dir_all(proc.join("7001")).unwrap();
+        fs::write(
+            proc.join("7001").join("stat"),
+            "7001 (sh) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 88888\n",
+        )
+        .unwrap();
+
+        let mut o = opts(dir.path(), &[], false);
+        // Point audit_log into a non-existent directory so Audit::open fails.
+        o.audit_log = dir.path().join("missing_dir").join("audit.jsonl");
+
+        let mut r = Fake::default();
+        let mut probed = false;
+        let res = signal_pid_targets_with_probe(
+            &proc,
+            &[PidTarget {
+                pid: 7001,
+                starttime: Some(88888),
+                comm: Some("sh".into()),
+                reason: "audit fail closed test".into(),
+            }],
+            Signal::Kill,
+            &o,
+            &mut r,
+            |_, _, _| {
+                probed = true;
+                (PidfdOutcome::Signaled, "should not run".into())
+            },
+        );
+        assert!(res.is_err(), "must fail when audit log cannot be opened");
+        assert!(
+            !probed,
+            "must not probe or signal when audit log fails to open"
+        );
+        assert!(r.ran.is_empty());
     }
 }
