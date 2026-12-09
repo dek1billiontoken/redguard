@@ -21,6 +21,14 @@ const I18N = {
     warn: 'warn',
     ok: 'ok',
     skip: 'not checked',
+    settingsTitle: 'Guard settings (redguard.toml)',
+    settingsDesc: 'Changes apply to the dashboard immediately and save to redguard.toml.',
+    strictAi: 'Strict AI preset (--strict-ai)',
+    honeyPrompts: 'AI honey-prompts (--honey-prompts)',
+    enforceMode: 'Enforce mode (--enforce)',
+    honeypotPaths: 'Honeypot paths (comma-separated)',
+    saveSettings: 'Save settings',
+    settingsSaved: 'Saved to redguard.toml',
     banTitle: 'Ban an IP',
     banDesc: 'Banned through fail2ban: the jail\'s bantime ends it. Loopback, your own address and allowlisted IPs are refused.',
     ip: 'IP address',
@@ -95,6 +103,14 @@ const I18N = {
     warn: 'เตือน',
     ok: 'ปกติ',
     skip: 'ไม่ได้ตรวจ',
+    settingsTitle: 'ตั้งค่าการป้องกัน (redguard.toml)',
+    settingsDesc: 'มีผลกับหน้าเว็บทันทีและบันทึกลงไฟล์ redguard.toml',
+    strictAi: 'โหมดเข้มงวดรับมือ AI (--strict-ai)',
+    honeyPrompts: 'เส้นทางล่อ AI (--honey-prompts)',
+    enforceMode: 'โหมดบังคับแบน (--enforce)',
+    honeypotPaths: 'Honeypot paths (คั่นด้วยจุลภาค)',
+    saveSettings: 'บันทึกการตั้งค่า',
+    settingsSaved: 'บันทึกลง redguard.toml แล้ว',
     banTitle: 'แบน IP',
     banDesc: 'แบนผ่าน fail2ban หมดอายุตาม bantime ของ jail ไม่ยอมแบน loopback, IP ของคุณเอง และ IP ใน allowlist',
     ip: 'IP',
@@ -157,6 +173,7 @@ let lang = localStorage.getItem('redguard.lang') ||
   ((navigator.language || '').toLowerCase().startsWith('th') ? 'th' : 'en');
 let session = null;
 let data = null;
+let guardCfg = null;
 
 function t(key, vars) {
   let s = (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
@@ -234,7 +251,12 @@ async function api(path, body) {
 
 async function load(refresh, force) {
   try {
-    data = await api('/api/overview' + (refresh ? '?refresh=1' : ''));
+    const [ov, cfg] = await Promise.all([
+      api('/api/overview' + (refresh ? '?refresh=1' : '')),
+      api('/api/config'),
+    ]);
+    data = ov;
+    guardCfg = cfg;
     render(force);
   } catch (e) {
     if (e.message !== 'session') toast(e.message, true);
@@ -453,6 +475,64 @@ function webshellCard() {
     rows.length ? table([t('path'), t('reasons')], rows) : el('p', { class: 'empty' }, t('webshellClean')));
 }
 
+function settingsCard() {
+  if (!guardCfg) return null;
+  const msg = el('span', { class: 'msg' });
+  const strictCb = el('input', { type: 'checkbox' });
+  strictCb.checked = !!guardCfg.strict_ai;
+  const honeyCb = el('input', { type: 'checkbox' });
+  honeyCb.checked = !!guardCfg.honey_prompts;
+  const enforceCb = el('input', { type: 'checkbox' });
+  enforceCb.checked = !!guardCfg.enforce;
+  const hpIn = el('input', { type: 'text', value: (guardCfg.honeypot_paths || []).join(', '), placeholder: '/admin-backup, /.env.bak' });
+  const btn = el('button', { type: 'submit', class: 'btn' }, t('saveSettings'));
+  if (!guardCfg.writable) {
+    strictCb.disabled = true;
+    honeyCb.disabled = true;
+    enforceCb.disabled = true;
+    hpIn.disabled = true;
+    btn.disabled = true;
+  }
+  const form = el('form', {
+    class: 'settings',
+    onsubmit: async (ev) => {
+      ev.preventDefault();
+      btn.disabled = true;
+      msg.textContent = '';
+      msg.className = 'msg';
+      const paths = hpIn.value.split(',').map((s) => s.trim()).filter(Boolean);
+      try {
+        guardCfg = await api('/api/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            strict_ai: strictCb.checked,
+            honey_prompts: honeyCb.checked,
+            enforce: enforceCb.checked,
+            honeypot_paths: paths,
+          }),
+        });
+        msg.textContent = t('settingsSaved');
+        msg.className = 'msg ok';
+        await load(true);
+      } catch (err) {
+        msg.textContent = err.message;
+        msg.className = 'msg err';
+      } finally {
+        btn.disabled = !guardCfg.writable;
+      }
+    },
+  },
+  el('div', { class: 'checks' },
+    el('label', { class: 'chk' }, strictCb, t('strictAi')),
+    el('label', { class: 'chk' }, honeyCb, t('honeyPrompts')),
+    el('label', { class: 'chk' }, enforceCb, t('enforceMode'))),
+  el('div', { class: 'fields' },
+    el('label', { class: 'wide' }, el('span', {}, t('honeypotPaths')), hpIn),
+    btn),
+  msg);
+  return card(t('settingsTitle'), null, t('settingsDesc'), form);
+}
+
 function actionsCard() {
   const rows = (data.actions || []).map((a) => el('tr', {},
     el('td', {}, when(a.ts)),
@@ -472,7 +552,7 @@ function render(force) {
   const app = document.getElementById('app');
   const a = document.activeElement;
   // Don't wipe what is being typed: a poll renders again later.
-  if (!force && a && (a.tagName === 'INPUT' || a.tagName === 'SELECT') && a.closest('form.ban')) return;
+  if (!force && a && (a.tagName === 'INPUT' || a.tagName === 'SELECT') && (a.closest('form.ban') || a.closest('form.settings'))) return;
   app.replaceChildren(
     topBar(),
     el('main', { class: 'dash' },
@@ -483,6 +563,7 @@ function render(force) {
         el('div', { class: 'grid2' }, webCard(), sshCard()),
         el('div', { class: 'grid2' }, bansCard(), doctorCard()),
         (data.fim || data.webshell) ? el('div', { class: 'grid2' }, fimCard(), webshellCard()) : null,
+        settingsCard(),
         actionsCard(),
       ] : el('p', { class: 'loading' }, t('loading'))));
 }

@@ -179,3 +179,8 @@ form.ban input[name=reason] { width: 24ch; }
 @media (forced-colors: active) {
   .badge { border: 1px solid CanvasText; }
 }
+
+form.settings .checks { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 12px; }
+form.settings .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 0.9rem; cursor: pointer; }
+form.settings .fields { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+form.settings label.wide { flex: 1 1 280px; display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; }
