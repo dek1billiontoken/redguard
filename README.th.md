@@ -41,8 +41,8 @@ sudo sh install.sh --enforce    # แบนผู้โจมตีผ่าน 
 
 - โหลด binary ของ release ล่าสุดตาม CPU แล้วเทียบกับ `SHA256SUMS` ของ release ถ้าไม่ตรงจะไม่ติดตั้ง (`--from-source` คอมไพล์ด้วย cargo แทน, `--version vX.Y.Z` เลือก release)
 - IP ที่คุณ SSH เข้ามาตอนติดตั้งจะอยู่ในรายชื่อห้ามแบนเสมอ พร้อมทุก `--allow IP/CIDR` ที่ใส่ (service ของ systemd มองไม่เห็น SSH session ของคุณ จึงต้องบันทึกไว้ตรงนี้ กันแบนตัวเอง)
-- ค่าตั้งอยู่ที่ `/etc/redguard/redguard.env` รันตัวติดตั้งซ้ำเพื่ออัปเกรด ค่าเดิมยังอยู่ เปลี่ยนเฉพาะที่สั่ง (`--enforce`, `--report-only`, `--allow` เพิ่ม)
-- ไฟล์ที่ตัวติดตั้งไม่ได้เขียนเองจะไม่ถูกแตะ `--dry-run` ดูว่าจะเปลี่ยนอะไร `--uninstall` ถอนออก (เก็บ audit log และ token ของ dashboard ไว้) `--with-fail2ban` ติดตั้ง fail2ban ให้ถ้ายังไม่มี
+- ค่าตั้งอยู่ที่ `/etc/redguard/redguard.env` (รวมถึง `WEBHOOK` และ `DASHBOARD_EXTRA`) รันตัวติดตั้งซ้ำเพื่ออัปเกรด ค่าเดิมยังอยู่ เปลี่ยนเฉพาะที่สั่ง (`--enforce`, `--report-only`, `--webhook URL`, `--allow` เพิ่ม)
+- ไฟล์ที่ตัวติดตั้งไม่ได้เขียนเองจะไม่ถูกแตะ `--dry-run` ดูว่าจะเปลี่ยนอะไร `--uninstall` ถอนออก (เก็บ audit log และ token ของ dashboard ไว้) `--with-fail2ban` ติดตั้ง fail2ban ให้ถ้ายังไม่มี และถ้าเครื่องไม่มี `/var/log/auth.log` จะสลับไปใช้ `--journal` (`systemd-journald`) ให้อัตโนมัติ
 
 บนเครื่องนักพัฒนา หรือที่อื่นที่มี Rust:
 
@@ -50,7 +50,7 @@ sudo sh install.sh --enforce    # แบนผู้โจมตีผ่าน 
 cargo install --git https://github.com/dek1billiontoken/redguard --locked
 ```
 
-pre-commit hook ต้องมี [reddog](https://github.com/dek1billiontoken/reddog) อยู่ใน `PATH` ถ้าไม่มีจะเตือนแล้วปล่อยผ่าน (ใส่ `--strict` เพื่อให้บล็อกแทน)
+pre-commit hook ตรวจไฟล์ที่ stage แบบ offline ในตัว (`check-ci` สำหรับ GitHub Actions workflow และเตือน lockfile ที่มี install script/ไม่ pin เวอร์ชัน) และเรียก [reddog](https://github.com/dek1billiontoken/reddog) สำหรับสแกนโค้ด/secret ถ้าเครื่องไม่มี `reddog` จะเตือนและข้ามส่วนของ reddog (ใส่ `--strict` เพื่อบล็อกแทน) แต่ถ้า workflow มีความเสี่ยง HIGH จะยังบล็อกทันที
 
 ## ตัวอย่าง
 
@@ -70,13 +70,14 @@ sudo redguard ssh-watch --log /var/log/auth.log --enforce --allow 10.0.0.0/8
 sudo redguard web-watch --log /var/log/nginx/access.log --enforce
 sudo redguard fim check --baseline /var/lib/redguard/fim.json --enforce
 
-# เฝ้าแบบ real-time (ควรตั้งเป็น systemd service ดูตัวอย่างใน README.md)
-sudo redguard web-watch --log /var/log/nginx/access.log --follow --enforce --strict-ai --honeypot-path /swagger-internal.json
+# เฝ้าแบบ real-time พร้อมแจ้งเตือน webhook (รองรับ Slack/Discord/JSON) และโหมด --journal สำหรับ SSH
+sudo redguard web-watch --log /var/log/nginx/access.log --follow --enforce --strict-ai --honeypot-path /swagger-internal.json --webhook https://hooks.example.com/...
+sudo redguard ssh-watch --journal --follow --enforce
 sudo redguard fim watch --baseline /var/lib/redguard/fim.json --enforce
 sudo redguard proc-watch --follow --enforce
 
-# หน้าเว็บ dashboard (เปิดจากเครื่องตัวเองผ่าน SSH tunnel)
-sudo redguard web
+# หน้าเว็บ dashboard (เปิดจากเครื่องตัวเองผ่าน SSH tunnel; เพิ่ม --fim-baseline / --web-root เพื่อแสดงการ์ด FIM และ web shell)
+sudo redguard web --fim-baseline /var/lib/redguard/fim.json --web-root /var/www/html
 ssh -L 8765:127.0.0.1:8765 you@server     # รันบนเครื่องคุณ แล้วเปิด http://127.0.0.1:8765
 
 # แบน / ปลดแบน / ดูรายการ
