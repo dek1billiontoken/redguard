@@ -529,6 +529,7 @@ pub enum Kind {
     Xss,
     Traversal,
     Injection,
+    Ssrf,
     Probe,
     ApiRecon,
     Scanner,
@@ -546,6 +547,7 @@ impl Kind {
             Kind::Xss => "xss",
             Kind::Traversal => "traversal",
             Kind::Injection => "injection",
+            Kind::Ssrf => "ssrf",
             Kind::Probe => "probe",
             Kind::ApiRecon => "api-recon",
             Kind::Scanner => "scanner",
@@ -570,6 +572,30 @@ impl Kind {
 
 fn any(hay: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| hay.contains(n))
+}
+
+const SSRF_METADATA: &[&str] = &[
+    "169.254.169.254",
+    "169.254.170.2",
+    "metadata.google.internal",
+    "metadata.goog",
+    "100.100.100.200",
+];
+
+const SSRF_SCHEMES: &[&str] = &["file://", "gopher://", "dict://", "php://", "ldap://"];
+
+const SSRF_LOOPBACK: &[&str] = &["://127.0.0.1", "://localhost", "://[::1]", "://0.0.0.0"];
+
+fn is_ssrf(normalized_target: &str) -> bool {
+    let Some((_, query)) = normalized_target.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or("");
+    if any(query, SSRF_METADATA) || any(query, SSRF_SCHEMES) {
+        return true;
+    }
+    let is_oauth_redirect = query.contains("redirect_uri=") || query.contains("callback=");
+    !is_oauth_redirect && any(query, SSRF_LOOPBACK)
 }
 
 pub fn classify(r: &Req, rules: &Rules) -> Vec<Kind> {
@@ -601,6 +627,9 @@ pub fn classify(r: &Req, rules: &Rules) -> Vec<Kind> {
     }
     if any(&t, INJECTION) || any(&ua, &["${jndi:", "() {"]) {
         kinds.push(Kind::Injection);
+    }
+    if is_ssrf(&t) {
+        kinds.push(Kind::Ssrf);
     }
     if (shell && !(200..300).contains(&r.status))
         || PROBE
@@ -1008,6 +1037,45 @@ pub fn follow(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssrf_detects_metadata_schemes_and_loopback_without_oauth_fp() {
+        let rules = super::Rules::new(vec![], vec![]);
+        let req = |target: &str| super::Req {
+            ip: "198.51.100.9".parse().unwrap(),
+            ts: Some(0),
+            method: "GET".into(),
+            target: target.into(),
+            status: 200,
+            ua: "Mozilla/5.0".into(),
+        };
+        assert!(
+            super::classify(
+                &req("/api/fetch?url=http://169.254.169.254/latest/meta-data/"),
+                &rules
+            )
+            .contains(&super::Kind::Ssrf)
+        );
+        assert!(
+            super::classify(&req("/api/fetch?url=file:///etc/passwd"), &rules)
+                .contains(&super::Kind::Ssrf)
+        );
+        assert!(
+            super::classify(
+                &req("/api/fetch?url=http://localhost:3000/admin-backup"),
+                &rules
+            )
+            .contains(&super::Kind::Ssrf)
+        );
+        assert!(
+            !super::classify(
+                &req("/oauth/authorize?redirect_uri=http://localhost:3000/cb"),
+                &rules
+            )
+            .contains(&super::Kind::Ssrf)
+        );
+        assert!(!super::classify(&req("/search?q=rust"), &rules).contains(&super::Kind::Ssrf));
+    }
+
     use super::*;
 
     fn line(ip: &str, req: &str, status: u16, ua: &str) -> String {
