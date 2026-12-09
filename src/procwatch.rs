@@ -257,19 +257,24 @@ pub fn step(
     }
 
     if opts.enforce {
-        let targets: Vec<(u32, String)> = fresh
+        let targets: Vec<enforce::PidTarget> = fresh
             .iter()
             .map(|f| {
-                (
-                    f.pid,
-                    format!(
+                let (starttime, comm) = enforce::read_proc_identity(proc_root, f.pid)
+                    .map(|(st, c)| (st, Some(c)))
+                    .unwrap_or((None, Some(f.child_name.clone())));
+                enforce::PidTarget {
+                    pid: f.pid,
+                    starttime,
+                    comm,
+                    reason: format!(
                         "{} (ppid {}) spawned {}: {}",
                         f.parent_name, f.ppid, f.child_name, f.cmdline
                     ),
-                )
+                }
             })
             .collect();
-        enforce::signal_pids(proc_root, &targets, signal, opts, runner)?;
+        enforce::signal_pid_targets(proc_root, &targets, signal, opts, runner)?;
     }
 
     Ok(fresh)

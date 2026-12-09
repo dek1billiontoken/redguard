@@ -637,8 +637,13 @@ pub fn read_proc_identity(proc_root: &Path, pid: u32) -> Option<(Option<u64>, St
 }
 
 /// Verifies that `<proc_root>/<pid>` still belongs to the same process instance
-/// before sending a signal.
+/// before sending a signal. Refuses when no expected identity (`starttime` or
+/// `comm`) is available or when `/proc/<pid>/stat` cannot be read.
 pub fn verify_pid_identity(proc_root: &Path, target: &PidTarget) -> bool {
+    let has_comm = target.comm.as_ref().is_some_and(|c| !c.is_empty());
+    if target.starttime.is_none() && !has_comm {
+        return false;
+    }
     let Some((cur_start, cur_comm)) = read_proc_identity(proc_root, target.pid) else {
         return false;
     };
@@ -656,8 +661,91 @@ pub fn verify_pid_identity(proc_root: &Path, target: &PidTarget) -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidfdOutcome {
+    Signaled,
+    UnsupportedFallback,
+    Refused(&'static str),
+    Failed,
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_pidfd_signal(
+    proc_root: &Path,
+    target: &PidTarget,
+    signal: Signal,
+) -> (PidfdOutcome, String) {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags, Signal as RustixSignal, pidfd_open, pidfd_send_signal};
+
+    let Ok(pid_raw) = i32::try_from(target.pid) else {
+        return (PidfdOutcome::Refused("invalid pid"), "invalid pid".into());
+    };
+    let Some(pid) = Pid::from_raw(pid_raw) else {
+        return (
+            PidfdOutcome::Refused("non-positive pid"),
+            "invalid pid".into(),
+        );
+    };
+
+    // Open pidfd BEFORE verifying /proc/<pid>/stat so the kernel pins this exact
+    // process instance against PID reuse between verification and signaling.
+    let pidfd = match pidfd_open(pid, PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOSYS) => {
+            return (
+                PidfdOutcome::UnsupportedFallback,
+                "pidfd_open returned ENOSYS".into(),
+            );
+        }
+        Err(err) => {
+            return (
+                PidfdOutcome::Refused("pidfd_open failed"),
+                format!("pidfd_open failed: {err}"),
+            );
+        }
+    };
+
+    if !verify_pid_identity(proc_root, target) {
+        return (
+            PidfdOutcome::Refused("process identity mismatch or unverified"),
+            "refused: process identity mismatch or unverified".into(),
+        );
+    }
+
+    let rsig = match signal {
+        Signal::Stop => RustixSignal::STOP,
+        Signal::Kill => RustixSignal::KILL,
+    };
+    match pidfd_send_signal(&pidfd, rsig) {
+        Ok(()) => (PidfdOutcome::Signaled, "pidfd_send_signal ok".into()),
+        Err(Errno::NOSYS) => (
+            PidfdOutcome::UnsupportedFallback,
+            "pidfd_send_signal returned ENOSYS".into(),
+        ),
+        Err(err) => (
+            PidfdOutcome::Failed,
+            format!("pidfd_send_signal failed: {err}"),
+        ),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_linux_pidfd_signal(
+    _proc_root: &Path,
+    _target: &PidTarget,
+    _signal: Signal,
+) -> (PidfdOutcome, String) {
+    (
+        PidfdOutcome::UnsupportedFallback,
+        "pidfd is Linux-only".into(),
+    )
+}
+
 /// Stops or kills `PidTarget` processes after enforcing PID 1 / self / parent
-/// guards and verifying `(starttime, comm)` against `/proc/<pid>/stat`.
+/// guards, opening a Linux `pidfd` when available, and verifying `(starttime,
+/// comm)` against `/proc/<pid>/stat`. Refuses enforcement if identity cannot
+/// be verified.
 pub fn signal_pid_targets(
     proc_root: &Path,
     targets: &[PidTarget],
@@ -665,50 +753,176 @@ pub fn signal_pid_targets(
     opts: &Opts,
     runner: &mut dyn Runner,
 ) -> Result<u8> {
+    signal_pid_targets_with_probe(proc_root, targets, signal, opts, runner, |pr, t, sig| {
+        if pr == Path::new("/proc") {
+            try_linux_pidfd_signal(pr, t, sig)
+        } else {
+            (
+                PidfdOutcome::UnsupportedFallback,
+                "synthetic proc_root".into(),
+            )
+        }
+    })
+}
+
+fn signal_pid_targets_with_probe<F>(
+    proc_root: &Path,
+    targets: &[PidTarget],
+    signal: Signal,
+    opts: &Opts,
+    runner: &mut dyn Runner,
+    mut pidfd_probe: F,
+) -> Result<u8>
+where
+    F: FnMut(&Path, &PidTarget, Signal) -> (PidfdOutcome, String),
+{
     let me = std::process::id();
     let parent = parent_pid(proc_root, me);
-    let mut actions = Vec::new();
+    let mut audit: Option<Audit> = None;
+    let ensure_audit = |audit: &mut Option<Audit>| -> Result<()> {
+        if audit.is_none() {
+            *audit = Some(Audit::open(&opts.audit_log, opts.dry_run)?);
+        }
+        Ok(())
+    };
+
+    let mut fallback_actions = Vec::new();
+    let mut failed = 0usize;
+
     for t in targets {
         if t.pid <= 1 || t.pid == me || Some(t.pid) == parent {
             continue;
         }
-        if (t.starttime.is_some() || t.comm.is_some()) && !verify_pid_identity(proc_root, t) {
-            eprintln!(
-                "redguard: skipping pid {} ({}) — PID identity changed before enforcement",
-                t.pid, t.reason
-            );
+        let kind = if signal == Signal::Stop {
+            "freeze"
+        } else {
+            "kill"
+        };
+        let undo = match signal {
+            Signal::Stop => format!("kill -CONT {}", t.pid),
+            Signal::Kill => "none (process ended)".into(),
+        };
+
+        if opts.dry_run {
+            if !verify_pid_identity(proc_root, t) {
+                eprintln!(
+                    "redguard: refusing pid {} ({}) — process identity unverified or changed",
+                    t.pid, t.reason
+                );
+                continue;
+            }
+            fallback_actions.push(Action {
+                kind,
+                target: t.pid.to_string(),
+                reason: t.reason.clone(),
+                argv: vec![
+                    "kill".into(),
+                    format!("-{}", signal.name()),
+                    t.pid.to_string(),
+                ],
+                undo,
+            });
             continue;
         }
-        actions.push(Action {
-            kind: if signal == Signal::Stop {
-                "freeze"
-            } else {
-                "kill"
-            },
-            target: t.pid.to_string(),
-            reason: t.reason.clone(),
-            argv: vec![
-                "kill".into(),
-                format!("-{}", signal.name()),
-                t.pid.to_string(),
-            ],
-            undo: match signal {
-                Signal::Stop => format!("kill -CONT {}", t.pid),
-                Signal::Kill => "none (process ended)".into(),
-            },
-        });
+
+        let (outcome, detail) = pidfd_probe(proc_root, t, signal);
+        match outcome {
+            PidfdOutcome::Signaled => {
+                ensure_audit(&mut audit)?;
+                if let Some(ref mut au) = audit {
+                    let target_s = t.pid.to_string();
+                    let _ = au.write(&Record {
+                        ts: now(),
+                        action: kind,
+                        target: &target_s,
+                        reason: &t.reason,
+                        ok: true,
+                        error: None,
+                        undo: &undo,
+                    });
+                }
+            }
+            PidfdOutcome::Refused(why) => {
+                eprintln!("redguard: refusing pid {} ({}) — {why}", t.pid, t.reason);
+                ensure_audit(&mut audit)?;
+                if let Some(ref mut au) = audit {
+                    let target_s = t.pid.to_string();
+                    let _ = au.write(&Record {
+                        ts: now(),
+                        action: "refused",
+                        target: &target_s,
+                        reason: &t.reason,
+                        ok: false,
+                        error: Some(&detail),
+                        undo: "none",
+                    });
+                }
+            }
+            PidfdOutcome::Failed => {
+                failed += 1;
+                ensure_audit(&mut audit)?;
+                if let Some(ref mut au) = audit {
+                    let target_s = t.pid.to_string();
+                    let _ = au.write(&Record {
+                        ts: now(),
+                        action: kind,
+                        target: &target_s,
+                        reason: &t.reason,
+                        ok: false,
+                        error: Some(&detail),
+                        undo: &undo,
+                    });
+                }
+            }
+            PidfdOutcome::UnsupportedFallback => {
+                if !verify_pid_identity(proc_root, t) {
+                    eprintln!(
+                        "redguard: refusing pid {} ({}) — process identity unverified or changed ({detail})",
+                        t.pid, t.reason
+                    );
+                    ensure_audit(&mut audit)?;
+                    if let Some(ref mut au) = audit {
+                        let target_s = t.pid.to_string();
+                        let _ = au.write(&Record {
+                            ts: now(),
+                            action: "refused",
+                            target: &target_s,
+                            reason: &t.reason,
+                            ok: false,
+                            error: Some("unverified process identity"),
+                            undo: "none",
+                        });
+                    }
+                    continue;
+                }
+                fallback_actions.push(Action {
+                    kind,
+                    target: t.pid.to_string(),
+                    reason: t.reason.clone(),
+                    argv: vec![
+                        "kill".into(),
+                        format!("-{}", signal.name()),
+                        t.pid.to_string(),
+                    ],
+                    undo,
+                });
+            }
+        }
     }
-    if actions.is_empty() {
-        return Ok(0);
+
+    if !fallback_actions.is_empty() {
+        ensure_audit(&mut audit)?;
+        if let Some(ref mut au) = audit {
+            failed += execute(&fallback_actions, opts.dry_run, au, runner);
+        }
     }
-    let mut audit = Audit::open(&opts.audit_log, opts.dry_run)?;
-    let failed = execute(&actions, opts.dry_run, &mut audit, runner);
     Ok(if failed > 0 { 3 } else { 0 })
 }
 
 /// Stops or kills arbitrary `(pid, reason)` targets (e.g. suspicious child
-/// processes spotted by `proc-watch`), enforcing PID 1 / self / parent guards
-/// and recording every action in the audit log.
+/// processes spotted by `proc-watch`), reading `/proc/<pid>/stat` to bind
+/// identity before enforcement and refusing if identity cannot be verified.
+#[cfg(test)]
 pub fn signal_pids(
     proc_root: &Path,
     targets: &[(u32, String)],
@@ -718,11 +932,16 @@ pub fn signal_pids(
 ) -> Result<u8> {
     let pid_targets: Vec<PidTarget> = targets
         .iter()
-        .map(|(pid, reason)| PidTarget {
-            pid: *pid,
-            starttime: None,
-            comm: None,
-            reason: reason.clone(),
+        .map(|(pid, reason)| {
+            let (starttime, comm) = read_proc_identity(proc_root, *pid)
+                .map(|(st, c)| (st, Some(c)))
+                .unwrap_or((None, None));
+            PidTarget {
+                pid: *pid,
+                starttime,
+                comm,
+                reason: reason.clone(),
+            }
         })
         .collect();
     signal_pid_targets(proc_root, &pid_targets, signal, opts, runner)
@@ -851,10 +1070,13 @@ mod tests {
         fs::create_dir_all(proc.join(me.to_string())).unwrap();
         fs::write(
             proc.join(me.to_string()).join("stat"),
-            format!(
-                "{me} (redguard) S 999 1 1
-"
-            ),
+            format!("{me} (redguard) S 999 1 1\n"),
+        )
+        .unwrap();
+        fs::create_dir_all(proc.join("4242")).unwrap();
+        fs::write(
+            proc.join("4242").join("stat"),
+            "4242 (bash) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 12345\n",
         )
         .unwrap();
 
@@ -1007,5 +1229,137 @@ mod tests {
         .unwrap();
         assert_eq!(code, 0);
         assert!(r.ran.is_empty(), "must never signal a reused PID");
+    }
+
+    #[test]
+    fn refuses_enforcement_when_process_identity_cannot_be_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = dir.path().join("proc");
+        fs::create_dir_all(&proc).unwrap();
+        let o = opts(dir.path(), &[], false);
+        let mut r = Fake::default();
+
+        // Missing /proc/5555/stat and no starttime/comm -> must refuse safely.
+        let code = signal_pid_targets(
+            &proc,
+            &[PidTarget {
+                pid: 5555,
+                starttime: None,
+                comm: None,
+                reason: "unverified target".into(),
+            }],
+            Signal::Kill,
+            &o,
+            &mut r,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(r.ran.is_empty(), "must not run kill on unverified target");
+        let log = fs::read_to_string(&o.audit_log).unwrap();
+        assert!(log.contains("\"action\":\"refused\""));
+    }
+
+    #[test]
+    fn handles_pidfd_supported_and_enosys_fallback_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = dir.path().join("proc");
+        fs::create_dir_all(proc.join("6001")).unwrap();
+        fs::write(
+            proc.join("6001").join("stat"),
+            "6001 (sh) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77777\n",
+        )
+        .unwrap();
+        let target = PidTarget {
+            pid: 6001,
+            starttime: Some(77777),
+            comm: Some("sh".into()),
+            reason: "test".into(),
+        };
+
+        // 1. Kernel supporting pidfd: signals via pidfd without calling kill subprocess.
+        let o1 = opts(dir.path(), &[], false);
+        let mut r1 = Fake::default();
+        let c1 = signal_pid_targets_with_probe(
+            &proc,
+            std::slice::from_ref(&target),
+            Signal::Stop,
+            &o1,
+            &mut r1,
+            |_, _, _| (PidfdOutcome::Signaled, "pidfd_send_signal ok".into()),
+        )
+        .unwrap();
+        assert_eq!(c1, 0);
+        assert!(r1.ran.is_empty(), "pidfd path should not shell out to kill");
+        let log1 = fs::read_to_string(&o1.audit_log).unwrap();
+        assert!(log1.contains("\"action\":\"freeze\""));
+
+        // 2. Kernel NOT supporting pidfd (ENOSYS): falls back to kill after /proc identity check.
+        let o2 = opts(dir.path(), &[], false);
+        let mut r2 = Fake::default();
+        let c2 = signal_pid_targets_with_probe(
+            &proc,
+            &[target],
+            Signal::Stop,
+            &o2,
+            &mut r2,
+            |_, _, _| (PidfdOutcome::UnsupportedFallback, "ENOSYS".into()),
+        )
+        .unwrap();
+        assert_eq!(c2, 0);
+        assert_eq!(r2.ran, vec!["kill -STOP 6001"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_linux_pidfd_kills_verified_child_and_refuses_mismatched_starttime() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let (starttime, comm) =
+            read_proc_identity(Path::new("/proc"), pid).expect("read child /proc stat");
+
+        let o = opts(dir.path(), &[], false);
+        let mut runner = System;
+
+        // 1. Mismatched starttime (simulating PID reuse) must REFUSE and leave child alive.
+        let c_refuse = signal_pid_targets(
+            Path::new("/proc"),
+            &[PidTarget {
+                pid,
+                starttime: starttime.map(|s| s + 999),
+                comm: Some(comm.clone()),
+                reason: "simulated pid reuse".into(),
+            }],
+            Signal::Kill,
+            &o,
+            &mut runner,
+        )
+        .unwrap();
+        assert_eq!(c_refuse, 0);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child must remain alive when starttime mismatches"
+        );
+
+        // 2. Verified identity must kill child via real pidfd_open + pidfd_send_signal.
+        let c_kill = signal_pid_targets(
+            Path::new("/proc"),
+            &[PidTarget {
+                pid,
+                starttime,
+                comm: Some(comm),
+                reason: "verified integration test".into(),
+            }],
+            Signal::Kill,
+            &o,
+            &mut runner,
+        )
+        .unwrap();
+        assert_eq!(c_kill, 0);
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "child should be terminated by SIGKILL");
     }
 }
