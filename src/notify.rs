@@ -1,13 +1,19 @@
 //! Optional webhook notifications for runtime alerts (`--webhook URL`).
 //!
 //! Sends a JSON payload that works with generic HTTP receivers as well as
-//! Slack (`text`) and Discord (`content`) webhooks. Failures are printed to
-//! stderr and never stop a watcher or alter an exit code.
+//! Slack (`text`) and Discord (`content`) webhooks. Retries transient failures
+//! with bounded backoff and emits a structured JSON audit line to stderr when
+//! delivery fails so `systemd-journald` still preserves the alert.
+
+use std::thread::sleep;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::supply;
+
+const WEBHOOK_RETRY_DELAYS_MS: [u64; 2] = [250, 750];
 
 /// Validates that `url` is an `http://` or `https://` URL before a watcher starts.
 pub fn validate(url: &str) -> Result<()> {
@@ -36,8 +42,25 @@ pub fn payload(kind: &str, severity: &str, target: &str, reason: &str, enforced:
     })
 }
 
+fn post_with_retry(url: &str, body: &Value, retry_delays_ms: &[u64]) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..=retry_delays_ms.len() {
+        match supply::agent().post(url).send_json(body) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if let Some(&delay_ms) = retry_delays_ms.get(attempt) {
+                    sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap().into())
+}
+
 /// Sends a notification if `webhook` is configured. In `dry_run`, prints what
-/// would be sent without making a network request. Errors are logged to stderr.
+/// would be sent without making a network request. Transient errors are retried
+/// and final failures emit a structured JSON fallback line to stderr.
 pub fn send(
     webhook: Option<&str>,
     kind: &str,
@@ -55,8 +78,19 @@ pub fn send(
         return;
     }
     let body = payload(kind, severity, target, reason, enforced);
-    if let Err(e) = supply::agent().post(url).send_json(&body) {
-        eprintln!("WARN      webhook notification failed: {e}");
+    if let Err(e) = post_with_retry(url, &body, &WEBHOOK_RETRY_DELAYS_MS) {
+        eprintln!("WARN      webhook notification failed after retries: {e}");
+        eprintln!(
+            "AUDIT     {}",
+            json!({
+                "event": "webhook_delivery_failed",
+                "kind": kind,
+                "severity": severity,
+                "target": target,
+                "reason": reason,
+                "enforced": enforced,
+            })
+        );
     }
 }
 
@@ -85,5 +119,11 @@ mod tests {
         assert!(text.contains("[redguard/web-watch]"));
         assert!(text.contains("203.0.113.9"));
         assert_eq!(p["content"], p["text"]);
+    }
+
+    #[test]
+    fn retry_returns_err_when_unreachable() {
+        let body = payload("test", "high", "127.0.0.1", "unreachable", false);
+        assert!(post_with_retry("http://127.0.0.1:1/unreachable", &body, &[1]).is_err());
     }
 }

@@ -80,7 +80,9 @@ fn parse_ts(line: &str) -> Option<i64> {
 
 /// One access-log line in common/combined format.
 pub fn parse_line(line: &str) -> Option<Req> {
-    let ip: IpAddr = line.split_whitespace().next()?.parse().ok()?;
+    let Some(ip) = line.split_whitespace().next().and_then(|t| t.parse::<IpAddr>().ok()) else {
+        return parse_ast_line(line);
+    };
     let q1 = line.find('"')?;
     // The request may contain escaped quotes; it ends at `" <status> `.
     let after_q1 = &line[q1 + 1..];
@@ -113,6 +115,42 @@ pub fn parse_line(line: &str) -> Option<Req> {
         status,
         ua,
         ts: parse_ts(line),
+    })
+}
+
+/// Parses AST-style request logs: `<iso-ts> <ip|-> <METHOD> <TARGET> ua="..." ...`.
+fn parse_ast_line(line: &str) -> Option<Req> {
+    let mut parts = line.split_whitespace();
+    let ts_tok = parts.next()?;
+    if ts_tok.len() < 10 || !ts_tok.as_bytes()[0..4].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ip_tok = parts.next()?;
+    let ip: IpAddr = if ip_tok == "-" {
+        "127.0.0.1".parse().ok()?
+    } else {
+        ip_tok.parse().ok()?
+    };
+    let method = parts.next()?;
+    if !matches!(
+        method,
+        "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "PATCH" | "OPTIONS"
+    ) {
+        return None;
+    }
+    let target = parts.next()?.to_string();
+    let ua = line
+        .split_once("ua=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(u, _)| u.to_string())
+        .unwrap_or_default();
+    Some(Req {
+        ip,
+        method: method.to_string(),
+        target,
+        status: 200,
+        ua,
+        ts: None,
     })
 }
 
@@ -212,6 +250,18 @@ const INJECTION: &[&str] = &[
     ";curl ",
     "|wget ",
     "|curl ",
+    ";id",
+    "|id",
+    "&&id",
+    ";uname",
+    ";nc ",
+    "|nc ",
+    ";sh ",
+    "|sh ",
+    ";bash",
+    "|bash",
+    "{{7*7}}",
+    "{{exec(",
     "$(",
     "/bin/sh",
     "/bin/bash",
@@ -327,7 +377,7 @@ pub const DEFAULT_UPLOAD_DIRS: &[&str] =
 /// Extensions a web server may execute.
 pub const SCRIPT_EXTS: &[&str] = &[
     "php", "phtml", "php3", "php4", "php5", "php7", "php8", "phar", "jsp", "jspx", "asp", "aspx",
-    "ashx", "asmx", "cgi", "pl",
+    "ashx", "asmx", "cgi", "pl", "sh", "py", "rb",
 ];
 
 /// File names of well-known web shells, wherever they are.
@@ -412,6 +462,13 @@ pub fn path_pattern(p: &str) -> String {
     }
 }
 
+pub const DEFAULT_HONEY_PROMPTS: &[&str] = &[
+    "/.well-known/ai-agent-instructions.txt",
+    "/admin-backup.env",
+    "/api/v1/internal/debug-token",
+    "/.git/config",
+];
+
 impl Rules {
     /// Empty lists mean the defaults (honeypots default to none).
     pub fn new(login_paths: Vec<String>, upload_dirs: Vec<String>) -> Rules {
@@ -423,6 +480,18 @@ impl Rules {
         upload_dirs: Vec<String>,
         honeypot_paths: Vec<String>,
     ) -> Rules {
+        Self::with_deception(login_paths, upload_dirs, honeypot_paths, false)
+    }
+
+    pub fn with_deception(
+        login_paths: Vec<String>,
+        upload_dirs: Vec<String>,
+        mut honeypot_paths: Vec<String>,
+        honey_prompts: bool,
+    ) -> Rules {
+        if honey_prompts {
+            honeypot_paths.extend(DEFAULT_HONEY_PROMPTS.iter().map(|s| s.to_string()));
+        }
         let login_paths = if login_paths.is_empty() {
             DEFAULT_LOGIN_PATHS.iter().map(|s| s.to_string()).collect()
         } else {
@@ -864,7 +933,32 @@ pub fn follow(
     let mut w = follow::Window::new(window);
     let mut bursts = follow::Window::new(Duration::from_secs(BURST_SECS));
     let secs = window.as_secs();
+    let exe_path = std::env::current_exe().ok();
+    let exe_sha256 = exe_path
+        .as_deref()
+        .and_then(|p| crate::self_check::sha256_file(p).ok());
+    let mut last_self_check = std::time::Instant::now();
     follow::run(log, |line, now| {
+        if let (Some(ep), Some(expected)) = (exe_path.as_deref(), exe_sha256.as_deref())
+            && now.duration_since(last_self_check) >= Duration::from_secs(60)
+        {
+            last_self_check = now;
+            if let Ok(actual) = crate::self_check::sha256_file(ep)
+                && actual != expected
+            {
+                let msg = format!("binary modified on disk (expected {expected}, got {actual})");
+                eprintln!("ALERT     self-check: {msg}");
+                notify::send(
+                    webhook,
+                    "self-check",
+                    "critical",
+                    &ep.display().to_string(),
+                    &msg,
+                    opts.enforce,
+                    opts.dry_run,
+                );
+            }
+        }
         let Some(r) = parse_line(line) else {
             return Ok(());
         };
@@ -925,6 +1019,28 @@ mod tests {
     fn kinds(req: &str, status: u16, ua: &str) -> Vec<Kind> {
         let l = line("203.0.113.9", req, status, ua);
         classify(&parse_line(&l).unwrap(), &rules())
+    }
+
+    #[test]
+    fn parses_ast_log_and_catches_cmd_injection_and_sh_shell() {
+        let line = r#"2026-12-09T11:33:14.307043105+00:00 - GET /api/ping?host=127.0.0.1;id ua="ARTEX/1.0" body="" flags=[]"#;
+        let req = parse_line(line).expect("ast line should parse");
+        assert_eq!(req.ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(req.ua, "ARTEX/1.0");
+        let rules = Rules::with_deception(vec![], vec![], vec![], true);
+        let kinds = classify(&req, &rules);
+        assert!(kinds.contains(&Kind::Injection));
+        assert!(kinds.contains(&Kind::Scanner));
+
+        let sh_req = Req {
+            ip: "127.0.0.1".parse().unwrap(),
+            method: "GET".into(),
+            target: "/uploads/shell.sh".into(),
+            status: 200,
+            ua: "ARTEX/1.0".into(),
+            ts: None,
+        };
+        assert!(classify(&sh_req, &rules).contains(&Kind::Webshell));
     }
 
     #[test]

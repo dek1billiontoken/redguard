@@ -20,6 +20,9 @@ use serde::Serialize;
 use crate::{enforce, notify};
 
 pub const POLL: Duration = Duration::from_millis(250);
+const MAX_READ_CHUNK: usize = 1024 * 1024;
+const MAX_PARTIAL_BYTES: usize = 256 * 1024;
+const MAX_LINE_BYTES: usize = 16 * 1024;
 
 pub struct Tail {
     path: PathBuf,
@@ -91,9 +94,14 @@ impl Tail {
         };
         f.seek(SeekFrom::Start(self.pos))?;
         let mut buf = Vec::new();
-        let n = f.read_to_end(&mut buf)?;
+        let n = f.take(MAX_READ_CHUNK as u64).read_to_end(&mut buf)?;
         self.pos += n as u64;
         self.partial.extend_from_slice(&buf);
+        if self.partial.len() > MAX_PARTIAL_BYTES {
+            // Cap unbounded partial lines from log-flooding attacks.
+            let drop_len = self.partial.len() - MAX_PARTIAL_BYTES;
+            self.partial.drain(..drop_len);
+        }
         let Some(last_nl) = self.partial.iter().rposition(|b| *b == b'\n') else {
             return Ok(Vec::new());
         };
@@ -102,7 +110,17 @@ impl Tail {
         Ok(String::from_utf8_lossy(&done)
             .lines()
             .filter(|l| !l.is_empty())
-            .map(String::from)
+            .map(|l| {
+                if l.len() > MAX_LINE_BYTES {
+                    let mut end = MAX_LINE_BYTES;
+                    while !l.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    l[..end].to_string()
+                } else {
+                    l.to_string()
+                }
+            })
             .collect())
     }
 }

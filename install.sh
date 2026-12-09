@@ -26,6 +26,7 @@ WITH_FAIL2BAN=0
 DRY=0
 ROOT=
 UNINSTALL=0
+IMMUTABLE=0
 ALLOW_IPS=
 ACCESS_LOG=
 AUTH_LOG=
@@ -49,6 +50,7 @@ Usage: sudo sh install.sh [options]
   --version vX.Y.Z    release to install (default: the latest)
   --from-source       build with cargo instead of downloading a release
   --binary PATH       install this redguard binary instead of downloading
+  --immutable         lock binary with chattr +i (Linux ext4/xfs)
   --no-services       install the binary only
   --no-start          write the services but don't start them
   --dry-run           print what would change, change nothing
@@ -104,6 +106,7 @@ while [ $# -gt 0 ]; do
 		BINARY=$2
 		shift
 		;;
+	--immutable) IMMUTABLE=1 ;;
 	--no-services) SERVICES=0 ;;
 	--no-start) START=0 ;;
 	--dry-run) DRY=1 ;;
@@ -271,9 +274,15 @@ install_binary() {
 		return 0
 	fi
 	mkdir -p "$ROOT/usr/local/bin"
+	if [ -f "$ROOT$BIN" ] && command -v chattr >/dev/null 2>&1; then
+		chattr -i "$ROOT$BIN" 2>/dev/null || true
+	fi
 	cp "$src" "$ROOT$BIN.new"
 	chmod 755 "$ROOT$BIN.new"
 	mv -f "$ROOT$BIN.new" "$ROOT$BIN"
+	if [ "$IMMUTABLE" = 1 ] && command -v chattr >/dev/null 2>&1; then
+		chattr +i "$ROOT$BIN" 2>/dev/null || warn "chattr +i failed on $BIN"
+	fi
 	say "wrote  $BIN ($("$ROOT$BIN" --version))"
 }
 
@@ -421,7 +430,16 @@ fi
 HARDEN="NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=read-only
-PrivateTmp=yes"
+PrivateTmp=yes
+LimitCORE=0
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=64
+LockPersonality=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes"
 
 units=
 if [ -n "$ACCESS_LOG" ] && [ -f "$ROOT$ACCESS_LOG" ]; then

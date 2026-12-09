@@ -2,6 +2,8 @@
 //! running. Runtime checks report by default; `--enforce` (opt-in) bans
 //! through fail2ban or stops processes, with the safeguards in `enforce`.
 
+#![forbid(unsafe_code)]
+
 mod ci;
 mod doctor;
 mod enforce;
@@ -12,6 +14,7 @@ mod lockfile;
 mod notify;
 mod pkg;
 mod procwatch;
+mod self_check;
 mod sshwatch;
 mod supply;
 mod web;
@@ -203,6 +206,9 @@ enum Cmd {
         /// request (repeatable, e.g. /swagger-internal.json).
         #[arg(long = "honeypot-path", value_name = "PATH")]
         honeypot_paths: Vec<String>,
+        /// Enable built-in AI-agent & scanner decoy/honey-prompt paths.
+        #[arg(long)]
+        honey_prompts: bool,
         #[arg(long)]
         json: bool,
         /// Watch the log live and react to new lines within a second.
@@ -235,6 +241,17 @@ enum Cmd {
         /// Optional HTTP/HTTPS webhook URL (Slack, Discord, or generic JSON) for alerts.
         #[arg(long, value_name = "URL")]
         webhook: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify redguard's own binary integrity (SHA-256) and file permissions.
+    SelfCheck {
+        /// Extra config/rules files to verify permissions and SHA-256 for (repeatable).
+        #[arg(long = "config", value_name = "PATH")]
+        configs: Vec<PathBuf>,
+        /// Expected SHA-256 hex digest of the redguard binary (or REDGUARD_SELF_SHA256).
+        #[arg(long, value_name = "HEX")]
+        expect_sha256: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -486,6 +503,7 @@ fn main() -> ExitCode {
             upload_dirs,
             login_paths,
             honeypot_paths,
+            honey_prompts,
             json,
             follow,
             window,
@@ -493,7 +511,12 @@ fn main() -> ExitCode {
             webhook,
             enforce,
         } => {
-            let rules = webwatch::Rules::with_honeypots(login_paths, upload_dirs, honeypot_paths);
+            let rules = webwatch::Rules::with_deception(
+                login_paths,
+                upload_dirs,
+                honeypot_paths,
+                honey_prompts,
+            );
             let base = if strict_ai {
                 webwatch::Thresholds::STRICT_AI
             } else {
@@ -528,6 +551,14 @@ fn main() -> ExitCode {
             webhook,
             json,
         } => webshell::run(&paths, &upload_dirs, json, webhook.as_deref()),
+        Cmd::SelfCheck {
+            configs,
+            expect_sha256,
+            json,
+        } => {
+            let exp = expect_sha256.or_else(|| std::env::var("REDGUARD_SELF_SHA256").ok());
+            self_check::run(&configs, exp.as_deref(), json)
+        }
         Cmd::Ban {
             ips,
             jail,
