@@ -90,9 +90,9 @@ enum Cmd {
         /// Poll interval in milliseconds when using --follow.
         #[arg(long, default_value_t = 250)]
         interval_ms: u64,
-        /// With --enforce: stop (freeze, reversible) or kill.
-        #[arg(long, value_enum, default_value = "stop")]
-        signal: enforce::Signal,
+        /// With --enforce: stop (freeze, reversible) or kill (default: stop).
+        #[arg(long, value_enum)]
+        signal: Option<enforce::Signal>,
         /// Optional HTTP/HTTPS webhook URL (Slack, Discord, or generic JSON) for alerts.
         #[arg(long, value_name = "URL")]
         webhook: Option<String>,
@@ -278,18 +278,18 @@ enum Cmd {
     },
     /// Inline HTTP reverse-proxy WAF: inspect and block attacks on the first request before forwarding.
     Proxy {
-        /// Local address to listen on (e.g. 127.0.0.1:8080).
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        listen: String,
-        /// Upstream application base URL (e.g. http://127.0.0.1:3000).
+        /// Local address to listen on (default: 127.0.0.1:8080, or [proxy].listen in redguard.toml).
+        #[arg(long)]
+        listen: Option<String>,
+        /// Upstream application base URL (e.g. http://127.0.0.1:3000, or [proxy].upstream in redguard.toml).
         #[arg(long, value_name = "URL")]
-        upstream: String,
+        upstream: Option<String>,
         /// Strip leaky upstream headers (Server, X-Powered-By, X-Debug-Build).
         #[arg(long)]
         strip_headers: bool,
         /// OWASP CRS anomaly score threshold for blocking (default: 5).
-        #[arg(long, default_value_t = crs::DEFAULT_ANOMALY_THRESHOLD)]
-        anomaly_threshold: u32,
+        #[arg(long)]
+        anomaly_threshold: Option<u32>,
         /// Decoy/honeypot path that triggers an immediate block/alert on first hit (repeatable).
         #[arg(long = "honeypot-path", value_name = "PATH")]
         honeypot_paths: Vec<String>,
@@ -309,12 +309,12 @@ enum Cmd {
     },
     /// Correlate JSONL alerts across proxy, web-watch, ssh-watch, proc-watch, fim, and self-check into multi-stage incidents.
     Correlate {
-        /// One or more JSONL / audit log files to correlate.
-        #[arg(required = true, value_name = "FILE")]
+        /// One or more JSONL / audit log files to correlate (or [correlate].inputs in redguard.toml).
+        #[arg(value_name = "FILE")]
         inputs: Vec<PathBuf>,
-        /// Maximum time window in seconds for correlating signals from the same actor/host.
-        #[arg(long, default_value_t = correlate::DEFAULT_WINDOW_SECS)]
-        window_secs: u64,
+        /// Maximum time window in seconds for correlating signals from the same actor/host (default: 300).
+        #[arg(long)]
+        window_secs: Option<u64>,
         /// Optional HTTP/HTTPS webhook URL for correlated incident alerts.
         #[arg(long, value_name = "URL")]
         webhook: Option<String>,
@@ -323,14 +323,14 @@ enum Cmd {
     },
     /// Linux kernel event sensor: monitor tracefs (sched_process_exec) or auditd EXECVE events.
     KernelWatch {
-        /// Kernel telemetry stream or audit log path (e.g. /sys/kernel/tracing/trace_pipe or /var/log/audit/audit.log).
-        #[arg(long, default_value = "/var/log/audit/audit.log")]
-        source: PathBuf,
+        /// Kernel telemetry stream or audit log path (default: /var/log/audit/audit.log).
+        #[arg(long)]
+        source: Option<PathBuf>,
         #[arg(long)]
         json: bool,
-        /// With --enforce: stop (SIGSTOP) or kill (SIGKILL).
-        #[arg(long, value_enum, default_value = "stop")]
-        signal: enforce::Signal,
+        /// With --enforce: stop (SIGSTOP) or kill (SIGKILL) (default: stop).
+        #[arg(long, value_enum)]
+        signal: Option<enforce::Signal>,
         /// Optional HTTP/HTTPS webhook URL for kernel alerts.
         #[arg(long, value_name = "URL")]
         webhook: Option<String>,
@@ -339,9 +339,9 @@ enum Cmd {
     },
     /// Enterprise central management hub: collect alerts from multiple redguard agents and correlate incidents.
     Hub {
-        /// Local address to bind the hub API on (e.g. 127.0.0.1:8790).
-        #[arg(long, default_value = "127.0.0.1:8790")]
-        listen: String,
+        /// Local address to bind the hub API on (default: 127.0.0.1:8790, or [hub].listen in redguard.toml).
+        #[arg(long)]
+        listen: Option<String>,
         /// Admin bearer token for read queries and fallback ingestion (or REDGUARD_HUB_TOKEN).
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
@@ -352,14 +352,14 @@ enum Cmd {
         #[arg(long, value_name = "PATH")]
         state: Option<PathBuf>,
         /// Correlation time window in seconds (default: 300).
-        #[arg(long, default_value_t = correlate::DEFAULT_WINDOW_SECS)]
-        window_secs: u64,
+        #[arg(long)]
+        window_secs: Option<u64>,
         /// Maximum state file size in bytes before retention/compaction runs (default: 10 MiB).
-        #[arg(long, default_value_t = hub::DEFAULT_MAX_STATE_BYTES)]
-        max_state_bytes: u64,
+        #[arg(long)]
+        max_state_bytes: Option<u64>,
         /// Retention window in seconds for compacted state entries (default: 86400).
-        #[arg(long, default_value_t = hub::DEFAULT_RETENTION_SECS)]
-        retention_secs: u64,
+        #[arg(long)]
+        retention_secs: Option<u64>,
     },
     /// Verify redguard's own binary integrity (SHA-256) and file permissions.
     SelfCheck {
@@ -437,16 +437,18 @@ enum HookAction {
 enum FimAction {
     /// Hash the given paths into a baseline file.
     Init {
-        #[arg(long, default_value = "redguard-fim.json")]
-        baseline: PathBuf,
-        #[arg(required = true)]
+        /// Baseline output path (default: redguard-fim.json, or [fim].baseline in redguard.toml).
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Paths to hash (or [fim].paths in redguard.toml).
         paths: Vec<PathBuf>,
     },
     /// Compare the paths in the baseline with what is on disk now
     /// (--enforce: stop processes running an added or modified file).
     Check {
-        #[arg(long, default_value = "redguard-fim.json")]
-        baseline: PathBuf,
+        /// Baseline path (default: redguard-fim.json, or [fim].baseline in redguard.toml).
+        #[arg(long)]
+        baseline: Option<PathBuf>,
         #[arg(long)]
         json: bool,
         /// With --enforce: stop (freeze, reversible) or kill.
@@ -461,8 +463,9 @@ enum FimAction {
     /// Continuously watch paths in the baseline for changes (--enforce:
     /// freeze or kill processes running an added or modified file).
     Watch {
-        #[arg(long, default_value = "redguard-fim.json")]
-        baseline: PathBuf,
+        /// Baseline path (default: redguard-fim.json, or [fim].baseline in redguard.toml).
+        #[arg(long)]
+        baseline: Option<PathBuf>,
         /// Poll interval in milliseconds.
         #[arg(long, default_value_t = 2000)]
         interval_ms: u64,
@@ -477,6 +480,44 @@ enum FimAction {
         #[command(flatten)]
         enforce: enforce::Opts,
     },
+}
+
+fn apply_enforce_cfg(enforce: &mut enforce::Opts, cfg: Option<&config::RedguardConfig>) {
+    if let Some(c) = cfg {
+        if enforce.allow.is_empty() {
+            enforce.allow = c.allow.clone();
+        }
+        if !enforce.enforce {
+            enforce.enforce = c.enforce;
+        }
+        if enforce.audit_log == Path::new("/var/log/redguard-enforce.jsonl")
+            && !c.audit_log.trim().is_empty()
+        {
+            enforce.audit_log = PathBuf::from(&c.audit_log);
+        }
+    }
+}
+
+fn resolve_webhook(
+    cli_webhook: Option<String>,
+    cfg: Option<&config::RedguardConfig>,
+) -> Option<String> {
+    cli_webhook.or_else(|| {
+        cfg.map(|c| c.webhook.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn resolve_fim_baseline(
+    cli_baseline: Option<PathBuf>,
+    cfg: Option<&config::RedguardConfig>,
+) -> PathBuf {
+    cli_baseline.unwrap_or_else(|| {
+        cfg.map(|c| c.fim_baseline.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("redguard-fim.json"))
+    })
 }
 
 fn main() -> ExitCode {
@@ -613,6 +654,16 @@ fn main() -> ExitCode {
                 if wcfg.web_roots.is_empty() && Path::new(&c.web_root).exists() {
                     wcfg.web_roots = vec![PathBuf::from(&c.web_root)];
                 }
+                if wcfg.listen == "127.0.0.1:8765".parse().unwrap()
+                    && let Ok(addr) = c.web_listen.parse()
+                {
+                    wcfg.listen = addr;
+                }
+                if wcfg.audit_log == Path::new("/var/log/redguard-enforce.jsonl")
+                    && !c.audit_log.trim().is_empty()
+                {
+                    wcfg.audit_log = PathBuf::from(&c.audit_log);
+                }
                 if wcfg.allow.is_empty() {
                     wcfg.allow = c.allow.clone();
                 }
@@ -630,7 +681,24 @@ fn main() -> ExitCode {
             .and_then(|a| supply::check_lock(&paths, a, &allow_new, offline, json)),
         Cmd::Fim {
             action: FimAction::Init { baseline, paths },
-        } => fim::init(&baseline, &paths),
+        } => {
+            let baseline = resolve_fim_baseline(baseline, cfg_val.as_ref());
+            let paths = if paths.is_empty() {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.fim_paths.iter().map(PathBuf::from).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            } else {
+                paths
+            };
+            if paths.is_empty() {
+                Err(anyhow::anyhow!(
+                    "at least one path is required (pass PATH or set [fim].paths in redguard.toml)"
+                ))
+            } else {
+                fim::init(&baseline, &paths)
+            }
+        }
         Cmd::Fim {
             action:
                 FimAction::Check {
@@ -638,9 +706,14 @@ fn main() -> ExitCode {
                     json,
                     signal,
                     webhook,
-                    enforce,
+                    mut enforce,
                 },
-        } => fim::check(&baseline, json, signal, &enforce, webhook.as_deref()),
+        } => {
+            let baseline = resolve_fim_baseline(baseline, cfg_val.as_ref());
+            let webhook = resolve_webhook(webhook, cfg_val.as_ref());
+            apply_enforce_cfg(&mut enforce, cfg_val.as_ref());
+            fim::check(&baseline, json, signal, &enforce, webhook.as_deref())
+        }
         Cmd::Fim {
             action:
                 FimAction::Watch {
@@ -649,16 +722,21 @@ fn main() -> ExitCode {
                     json,
                     signal,
                     webhook,
-                    enforce,
+                    mut enforce,
                 },
-        } => fim::watch(
-            &baseline,
-            Duration::from_millis(interval_ms.max(100)),
-            json,
-            signal,
-            &enforce,
-            webhook.as_deref(),
-        ),
+        } => {
+            let baseline = resolve_fim_baseline(baseline, cfg_val.as_ref());
+            let webhook = resolve_webhook(webhook, cfg_val.as_ref());
+            apply_enforce_cfg(&mut enforce, cfg_val.as_ref());
+            fim::watch(
+                &baseline,
+                Duration::from_millis(interval_ms.max(100)),
+                json,
+                signal,
+                &enforce,
+                webhook.as_deref(),
+            )
+        }
         Cmd::ProcWatch {
             parents,
             allow_cmds,
@@ -667,8 +745,32 @@ fn main() -> ExitCode {
             interval_ms,
             signal,
             webhook,
-            enforce,
+            mut enforce,
         } => {
+            let parents = if parents.is_empty() {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.proc_watch_parents.clone())
+                    .unwrap_or_default()
+            } else {
+                parents
+            };
+            let allow_cmds = if allow_cmds.is_empty() {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.proc_watch_allow_cmd.clone())
+                    .unwrap_or_default()
+            } else {
+                allow_cmds
+            };
+            let signal = signal.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| config::parse_signal(&c.proc_watch_signal))
+                    .unwrap_or(enforce::Signal::Stop)
+            });
+            let webhook = resolve_webhook(webhook, cfg_val.as_ref());
+            apply_enforce_cfg(&mut enforce, cfg_val.as_ref());
             let rules = procwatch::Rules::new(parents, allow_cmds);
             if follow {
                 procwatch::follow(
@@ -692,7 +794,7 @@ fn main() -> ExitCode {
             window,
             jail,
             webhook,
-            enforce,
+            mut enforce,
         } => {
             let log = log.unwrap_or_else(|| {
                 cfg_val
@@ -703,21 +805,8 @@ fn main() -> ExitCode {
             let journal = journal || cfg_val.as_ref().is_some_and(|c| c.ssh_journal);
             let threshold =
                 threshold.unwrap_or_else(|| cfg_val.as_ref().map(|c| c.ssh_threshold).unwrap_or(5));
-            let webhook = webhook.or_else(|| {
-                cfg_val
-                    .as_ref()
-                    .map(|c| c.webhook.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
-            let mut enforce = enforce;
-            if let Some(ref c) = cfg_val {
-                if enforce.allow.is_empty() {
-                    enforce.allow = c.allow.clone();
-                }
-                if !enforce.enforce {
-                    enforce.enforce = c.enforce;
-                }
-            }
+            let webhook = resolve_webhook(webhook, cfg_val.as_ref());
+            apply_enforce_cfg(&mut enforce, cfg_val.as_ref());
             if follow {
                 let w = Duration::from_secs(window.max(1));
                 sshwatch::follow(
@@ -759,7 +848,7 @@ fn main() -> ExitCode {
             window,
             jail,
             webhook,
-            enforce,
+            mut enforce,
         } => {
             let log = log.unwrap_or_else(|| {
                 cfg_val
@@ -793,21 +882,8 @@ fn main() -> ExitCode {
             } else {
                 login_paths
             };
-            let webhook = webhook.or_else(|| {
-                cfg_val
-                    .as_ref()
-                    .map(|c| c.webhook.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
-            let mut enforce = enforce;
-            if let Some(ref c) = cfg_val {
-                if enforce.allow.is_empty() {
-                    enforce.allow = c.allow.clone();
-                }
-                if !enforce.enforce {
-                    enforce.enforce = c.enforce;
-                }
-            }
+            let webhook = resolve_webhook(webhook, cfg_val.as_ref());
+            apply_enforce_cfg(&mut enforce, cfg_val.as_ref());
             let rules = webwatch::Rules::with_deception(
                 login_paths,
                 upload_dirs,
@@ -847,7 +923,18 @@ fn main() -> ExitCode {
             upload_dirs,
             webhook,
             json,
-        } => webshell::run(&paths, &upload_dirs, json, webhook.as_deref()),
+        } => {
+            let upload_dirs = if upload_dirs.is_empty() {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.upload_dirs.clone())
+                    .unwrap_or_default()
+            } else {
+                upload_dirs
+            };
+            let webhook = resolve_webhook(webhook, cfg_val.as_ref());
+            webshell::run(&paths, &upload_dirs, json, webhook.as_deref())
+        }
         Cmd::Proxy {
             listen,
             upstream,
@@ -858,34 +945,132 @@ fn main() -> ExitCode {
             upload_dirs,
             webhook,
             json,
-            enforce,
+            mut enforce,
         } => {
-            let rules =
-                webwatch::Rules::with_deception(vec![], upload_dirs, honeypot_paths, honey_prompts);
-            let cfg = proxy::Config {
-                listen,
-                upstream,
-                strip_headers,
-                anomaly_threshold,
-                json,
-                webhook,
-                enforce,
+            let listen = listen.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.proxy_listen.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| config::DEFAULT_PROXY_LISTEN.to_string())
+            });
+            let upstream = upstream
+                .or_else(|| {
+                    cfg_val
+                        .as_ref()
+                        .map(|c| c.proxy_upstream.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            let strip_headers =
+                strip_headers || cfg_val.as_ref().is_some_and(|c| c.proxy_strip_headers);
+            let anomaly_threshold = anomaly_threshold.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.proxy_anomaly_threshold)
+                    .unwrap_or(crs::DEFAULT_ANOMALY_THRESHOLD)
+            });
+            let honeypot_paths = if honeypot_paths.is_empty() {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.honeypot_paths.clone())
+                    .unwrap_or_default()
+            } else {
+                honeypot_paths
             };
-            proxy::serve(cfg, rules)
+            let honey_prompts = honey_prompts || cfg_val.as_ref().is_some_and(|c| c.honey_prompts);
+            let upload_dirs = if upload_dirs.is_empty() {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.upload_dirs.clone())
+                    .unwrap_or_default()
+            } else {
+                upload_dirs
+            };
+            let webhook = resolve_webhook(webhook, cfg_val.as_ref());
+            apply_enforce_cfg(&mut enforce, cfg_val.as_ref());
+            if upstream.is_empty() {
+                Err(anyhow::anyhow!(
+                    "--upstream is required (or set [proxy].upstream in redguard.toml)"
+                ))
+            } else {
+                let rules = webwatch::Rules::with_deception(
+                    vec![],
+                    upload_dirs,
+                    honeypot_paths,
+                    honey_prompts,
+                );
+                let cfg = proxy::Config {
+                    listen,
+                    upstream,
+                    strip_headers,
+                    anomaly_threshold,
+                    json,
+                    webhook,
+                    enforce,
+                };
+                proxy::serve(cfg, rules)
+            }
         }
         Cmd::Correlate {
             inputs,
             window_secs,
             webhook,
             json,
-        } => correlate::run(&inputs, window_secs, json, webhook.as_deref()),
+        } => {
+            let inputs = if inputs.is_empty() {
+                cfg_val
+                    .as_ref()
+                    .map(|c| {
+                        c.correlate_inputs
+                            .iter()
+                            .map(PathBuf::from)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            } else {
+                inputs
+            };
+            let window_secs = window_secs.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.correlate_window_secs)
+                    .unwrap_or(correlate::DEFAULT_WINDOW_SECS)
+            });
+            let webhook = resolve_webhook(webhook, cfg_val.as_ref());
+            if inputs.is_empty() {
+                Err(anyhow::anyhow!(
+                    "at least one input file is required (pass FILE or set [correlate].inputs in redguard.toml)"
+                ))
+            } else {
+                correlate::run(&inputs, window_secs, json, webhook.as_deref())
+            }
+        }
         Cmd::KernelWatch {
             source,
             json,
             signal,
             webhook,
-            enforce,
-        } => kernel::run(&source, json, signal, &enforce, webhook.as_deref()),
+            mut enforce,
+        } => {
+            let source = source.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.kernel_watch_source.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/var/log/audit/audit.log"))
+            });
+            let signal = signal.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| config::parse_signal(&c.kernel_watch_signal))
+                    .unwrap_or(enforce::Signal::Stop)
+            });
+            let webhook = resolve_webhook(webhook, cfg_val.as_ref());
+            apply_enforce_cfg(&mut enforce, cfg_val.as_ref());
+            kernel::run(&source, json, signal, &enforce, webhook.as_deref())
+        }
         Cmd::Hub {
             listen,
             token,
@@ -895,6 +1080,38 @@ fn main() -> ExitCode {
             max_state_bytes,
             retention_secs,
         } => {
+            let listen = listen.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.hub_listen.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "127.0.0.1:8790".to_string())
+            });
+            let state = state.or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.hub_state.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+            let window_secs = window_secs.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.hub_window_secs)
+                    .unwrap_or(correlate::DEFAULT_WINDOW_SECS)
+            });
+            let max_state_bytes = max_state_bytes.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.hub_max_state_bytes)
+                    .unwrap_or(hub::DEFAULT_MAX_STATE_BYTES)
+            });
+            let retention_secs = retention_secs.unwrap_or_else(|| {
+                cfg_val
+                    .as_ref()
+                    .map(|c| c.hub_retention_secs)
+                    .unwrap_or(hub::DEFAULT_RETENTION_SECS)
+            });
             let tok = token
                 .or_else(|| std::env::var("REDGUARD_HUB_TOKEN").ok())
                 .unwrap_or_default();
@@ -927,9 +1144,17 @@ fn main() -> ExitCode {
         }
         Cmd::Bans {
             jail,
-            audit_log,
+            mut audit_log,
             json,
-        } => enforce::list_bans(&jail, &audit_log, json, &mut enforce::System),
+        } => {
+            if audit_log == Path::new("/var/log/redguard-enforce.jsonl")
+                && let Some(ref c) = cfg_val
+                && !c.audit_log.trim().is_empty()
+            {
+                audit_log = PathBuf::from(&c.audit_log);
+            }
+            enforce::list_bans(&jail, &audit_log, json, &mut enforce::System)
+        }
     };
     match r {
         Ok(code) => ExitCode::from(code),
@@ -937,5 +1162,86 @@ fn main() -> ExitCode {
             eprintln!("redguard: {e:#}");
             ExitCode::from(3)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_config_backed_subcommands_without_required_flags() {
+        assert!(Cli::try_parse_from(["redguard", "proxy"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "redguard",
+                "proxy",
+                "--listen",
+                "127.0.0.1:9999",
+                "--upstream",
+                "http://127.0.0.1:3000",
+                "--anomaly-threshold",
+                "7",
+                "--strip-headers",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["redguard", "correlate"]).is_ok());
+        assert!(Cli::try_parse_from(["redguard", "fim", "init"]).is_ok());
+        assert!(Cli::try_parse_from(["redguard", "fim", "check"]).is_ok());
+        assert!(Cli::try_parse_from(["redguard", "proc-watch"]).is_ok());
+        assert!(Cli::try_parse_from(["redguard", "kernel-watch"]).is_ok());
+        assert!(Cli::try_parse_from(["redguard", "hub"]).is_ok());
+    }
+
+    #[test]
+    fn enforce_and_webhook_helpers_respect_cli_override_over_config() {
+        let cfg = config::RedguardConfig {
+            enforce: true,
+            allow: vec!["10.0.0.0/8".into()],
+            audit_log: "logs/custom-audit.jsonl".into(),
+            webhook: "https://hooks.example.com/cfg".into(),
+            fim_baseline: "logs/fim.json".into(),
+            ..Default::default()
+        };
+
+        // Config fills defaults when CLI leaves them unset.
+        let mut opts = enforce::Opts {
+            enforce: false,
+            dry_run: false,
+            allow: vec![],
+            audit_log: PathBuf::from("/var/log/redguard-enforce.jsonl"),
+        };
+        apply_enforce_cfg(&mut opts, Some(&cfg));
+        assert!(opts.enforce);
+        assert_eq!(opts.allow, vec!["10.0.0.0/8"]);
+        assert_eq!(opts.audit_log, PathBuf::from("logs/custom-audit.jsonl"));
+        assert_eq!(
+            resolve_webhook(None, Some(&cfg)).as_deref(),
+            Some("https://hooks.example.com/cfg")
+        );
+        assert_eq!(
+            resolve_fim_baseline(None, Some(&cfg)),
+            PathBuf::from("logs/fim.json")
+        );
+
+        // Explicit CLI values override config values.
+        let mut cli_opts = enforce::Opts {
+            enforce: true,
+            dry_run: true,
+            allow: vec!["192.168.1.0/24".into()],
+            audit_log: PathBuf::from("/tmp/cli-audit.jsonl"),
+        };
+        apply_enforce_cfg(&mut cli_opts, Some(&cfg));
+        assert_eq!(cli_opts.allow, vec!["192.168.1.0/24"]);
+        assert_eq!(cli_opts.audit_log, PathBuf::from("/tmp/cli-audit.jsonl"));
+        assert_eq!(
+            resolve_webhook(Some("https://hooks.example.com/cli".into()), Some(&cfg)).as_deref(),
+            Some("https://hooks.example.com/cli")
+        );
+        assert_eq!(
+            resolve_fim_baseline(Some(PathBuf::from("/tmp/cli-fim.json")), Some(&cfg)),
+            PathBuf::from("/tmp/cli-fim.json")
+        );
     }
 }

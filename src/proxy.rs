@@ -42,6 +42,9 @@ const BODY_INJECTION: &[&str] = &[
     "/bin/bash",
     "$(",
     "{{exec(",
+    "{{read(",
+    "${7*7}",
+    "#{7*7}",
     "${jndi:",
 ];
 const STRIP_RESPONSE_HEADERS: &[&str] = &["server", "x-powered-by", "x-debug-build"];
@@ -68,8 +71,10 @@ pub struct ProxyEvent {
     pub blocked: bool,
 }
 
-/// Inspects an incoming request (URL, headers, and body) before forwarding.
-/// Returns a non-empty list of matched rule names when malicious.
+/// Inspects an incoming request (URL, UA, and body) for direct non-CRS WAF hits
+/// before forwarding. Scanner user agents are scored through OWASP CRS rule
+/// `913100` (weight 3) so `--anomaly-threshold` controls whether UA-only matches
+/// block.
 pub fn inspect_request(
     ip: IpAddr,
     method: &str,
@@ -91,7 +96,10 @@ pub fn inspect_request(
         .filter(|k| {
             !matches!(
                 k,
-                webwatch::Kind::Login | webwatch::Kind::AuthError | webwatch::Kind::Error
+                webwatch::Kind::Login
+                    | webwatch::Kind::AuthError
+                    | webwatch::Kind::Error
+                    | webwatch::Kind::Scanner
             )
         })
         .map(|k| k.name().to_string())
@@ -125,6 +133,38 @@ pub fn inspect_request(
     reasons
 }
 
+/// Evaluates both direct WAF rules and OWASP CRS anomaly scoring (on
+/// double-URL-decoded target, headers, UA, and body). Returns `(triggered,
+/// combined_reasons, crs_eval)` where `triggered` is true iff a direct WAF rule
+/// matched or `crs_eval.exceeded` is true.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_request(
+    ip: IpAddr,
+    method: &str,
+    target: &str,
+    ua: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    rules: &webwatch::Rules,
+    anomaly_threshold: u32,
+) -> (bool, Vec<String>, crs::CrsEvaluation) {
+    let direct_reasons = inspect_request(ip, method, target, ua, body, rules);
+    let decoded_once = webwatch::percent_decode(target);
+    let decoded_target = webwatch::percent_decode(&decoded_once);
+    let crs_eval =
+        crs::evaluate_with_headers(&decoded_target, ua, headers, body, anomaly_threshold);
+
+    let triggered = !direct_reasons.is_empty() || crs_eval.exceeded;
+    let mut reasons = direct_reasons;
+    for m in &crs_eval.matches {
+        let tag = format!("CRS-{}:{}", m.rule_id, m.category);
+        if !reasons.contains(&tag) {
+            reasons.push(tag);
+        }
+    }
+    (triggered, reasons, crs_eval)
+}
+
 fn should_strip_response_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     STRIP_RESPONSE_HEADERS.contains(&lower.as_str())
@@ -134,15 +174,48 @@ fn should_strip_response_header(name: &str) -> bool {
         )
 }
 
+/// Returns request headers augmented with `X-Forwarded-For` (appending
+/// `client_ip` if already present) and `X-Real-IP` set to `client_ip`.
+fn with_forwarded_headers(
+    req_headers: &[(String, String)],
+    client_ip: IpAddr,
+) -> Vec<(String, String)> {
+    let client_ip_str = client_ip.to_string();
+    let mut existing_xff: Vec<&str> = Vec::new();
+    let mut out = Vec::with_capacity(req_headers.len() + 2);
+    for (k, v) in req_headers {
+        if k.eq_ignore_ascii_case("x-forwarded-for") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                existing_xff.push(trimmed);
+            }
+        } else if k.eq_ignore_ascii_case("x-real-ip") {
+            continue;
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    let xff_val = if existing_xff.is_empty() {
+        client_ip_str.clone()
+    } else {
+        format!("{}, {client_ip_str}", existing_xff.join(", "))
+    };
+    out.push(("X-Forwarded-For".to_string(), xff_val));
+    out.push(("X-Real-IP".to_string(), client_ip_str));
+    out
+}
+
 struct UpstreamResponse {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn forward_request(
     agent: &ureq::Agent,
     upstream_base: &str,
+    client_ip: IpAddr,
     method: &Method,
     target: &str,
     req_headers: &[(String, String)],
@@ -150,52 +223,53 @@ fn forward_request(
     strip_headers: bool,
 ) -> Result<UpstreamResponse> {
     let url = format!("{}{}", upstream_base.trim_end_matches('/'), target);
+    let headers = with_forwarded_headers(req_headers, client_ip);
     let resp = match method {
         Method::Get => {
             let mut r = agent.get(&url);
-            for (k, v) in req_headers {
+            for (k, v) in &headers {
                 r = r.header(k, v);
             }
             r.call()
         }
         Method::Head => {
             let mut r = agent.head(&url);
-            for (k, v) in req_headers {
+            for (k, v) in &headers {
                 r = r.header(k, v);
             }
             r.call()
         }
         Method::Delete => {
             let mut r = agent.delete(&url);
-            for (k, v) in req_headers {
+            for (k, v) in &headers {
                 r = r.header(k, v);
             }
             r.call()
         }
         Method::Post => {
             let mut r = agent.post(&url);
-            for (k, v) in req_headers {
+            for (k, v) in &headers {
                 r = r.header(k, v);
             }
             r.send(body)
         }
         Method::Put => {
             let mut r = agent.put(&url);
-            for (k, v) in req_headers {
+            for (k, v) in &headers {
                 r = r.header(k, v);
             }
             r.send(body)
         }
         Method::Patch => {
             let mut r = agent.patch(&url);
-            for (k, v) in req_headers {
+            for (k, v) in &headers {
                 r = r.header(k, v);
             }
             r.send(body)
         }
         _ => {
             let mut r = agent.get(&url);
-            for (k, v) in req_headers {
+            for (k, v) in &headers {
                 r = r.header(k, v);
             }
             r.call()
@@ -246,6 +320,7 @@ fn handle_one(
     let method = req.method().clone();
     let target = req.url().to_string();
     let mut ua = String::new();
+    let mut inspect_headers = Vec::new();
     let mut forward_headers = Vec::new();
     for h in req.headers() {
         let k = h.field.as_str().as_str();
@@ -253,6 +328,7 @@ fn handle_one(
         if k.eq_ignore_ascii_case("user-agent") {
             ua = v.to_string();
         }
+        inspect_headers.push((k.to_string(), v.to_string()));
         if !matches!(
             k.to_ascii_lowercase().as_str(),
             "host" | "connection" | "keep-alive" | "transfer-encoding" | "content-length"
@@ -267,15 +343,17 @@ fn handle_one(
         .take(MAX_INSPECT_BODY_BYTES as u64)
         .read_to_end(&mut body);
 
-    let mut reasons = inspect_request(client_ip, method.as_str(), &target, &ua, &body, rules);
-    let crs_eval = crs::evaluate(&target, &ua, &body, cfg.anomaly_threshold);
-    for m in &crs_eval.matches {
-        let tag = format!("CRS-{}:{}", m.rule_id, m.category);
-        if !reasons.contains(&tag) {
-            reasons.push(tag);
-        }
-    }
-    if !reasons.is_empty() || crs_eval.exceeded {
+    let (triggered, reasons, crs_eval) = evaluate_request(
+        client_ip,
+        method.as_str(),
+        &target,
+        &ua,
+        &inspect_headers,
+        &body,
+        rules,
+        cfg.anomaly_threshold,
+    );
+    if triggered {
         let blocked = cfg.enforce.enforce && !cfg.enforce.dry_run;
         let event = ProxyEvent {
             client_ip: client_ip.to_string(),
@@ -337,6 +415,7 @@ fn handle_one(
     match forward_request(
         agent,
         &cfg.upstream,
+        client_ip,
         &method,
         &target,
         &forward_headers,
@@ -386,8 +465,8 @@ pub fn serve(cfg: Config, rules: webwatch::Rules) -> Result<u8> {
     let mut last_self_check = Instant::now();
 
     eprintln!(
-        "redguard inline WAF listening on http://{} -> {} (enforce={}, strip_headers={})",
-        cfg.listen, cfg.upstream, cfg.enforce.enforce, cfg.strip_headers
+        "redguard inline WAF listening on http://{} -> {} (enforce={}, strip_headers={}, anomaly_threshold={})",
+        cfg.listen, cfg.upstream, cfg.enforce.enforce, cfg.strip_headers, cfg.anomaly_threshold
     );
 
     for req in server.incoming_requests() {
@@ -421,7 +500,7 @@ pub fn serve(cfg: Config, rules: webwatch::Rules) -> Result<u8> {
 mod tests {
     use super::*;
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
     use std::thread;
@@ -468,15 +547,121 @@ mod tests {
     }
 
     #[test]
+    fn anomaly_threshold_respects_crs_score_and_double_decoding_and_headers() {
+        let rules = webwatch::Rules::with_deception(vec![], vec![], vec![], true);
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Score-3 CRS-only scanner UA must NOT trigger at threshold 5.
+        let (triggered, reasons, eval) =
+            evaluate_request(ip, "GET", "/", "ARTEX/1.0", &[], b"", &rules, 5);
+        assert!(!triggered, "score 3 must not block at threshold 5");
+        assert_eq!(eval.total_score, 3);
+        assert!(!eval.exceeded);
+        assert!(reasons.contains(&"CRS-913100:scanner".to_string()));
+
+        // Same score-3 scanner UA DOES trigger when threshold is lowered to 3.
+        let (triggered_low, _, eval_low) =
+            evaluate_request(ip, "GET", "/", "APEX/1.0", &[], b"", &rules, 3);
+        assert!(triggered_low, "score 3 must block at threshold 3");
+        assert_eq!(eval_low.total_score, 3);
+        assert!(eval_low.exceeded);
+
+        // Double-URL-encoded SQLi triggers CRS 942100 (score 5) even at threshold 5.
+        let (triggered_dbl, reasons_dbl, eval_dbl) = evaluate_request(
+            ip,
+            "GET",
+            "/search?q=1%2527%2520UNION%2520SELECT%25201,2--",
+            "Mozilla/5.0",
+            &[],
+            b"",
+            &rules,
+            5,
+        );
+        assert!(triggered_dbl);
+        assert!(eval_dbl.exceeded);
+        assert!(eval_dbl.matches.iter().any(|m| m.rule_id == 942100));
+        assert!(reasons_dbl.contains(&"CRS-942100:sqli".to_string()));
+
+        // Direct WAF hit (honeypot) blocks even when CRS score is 0 < threshold.
+        let (triggered_hp, reasons_hp, eval_hp) = evaluate_request(
+            ip,
+            "GET",
+            "/.well-known/ai-agent-instructions.txt",
+            "Mozilla/5.0",
+            &[],
+            b"",
+            &rules,
+            10,
+        );
+        assert!(triggered_hp);
+        assert_eq!(eval_hp.total_score, 0);
+        assert!(reasons_hp.contains(&"honeypot".to_string()));
+
+        // JWT alg:none in Authorization header triggers CRS 943100 (score 5).
+        let hdrs = vec![(
+            "Authorization".to_string(),
+            "Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiJ9.".to_string(),
+        )];
+        let (triggered_jwt, reasons_jwt, eval_jwt) = evaluate_request(
+            ip,
+            "GET",
+            "/api/admin",
+            "Mozilla/5.0",
+            &hdrs,
+            b"",
+            &rules,
+            5,
+        );
+        assert!(triggered_jwt);
+        assert!(eval_jwt.exceeded);
+        assert!(eval_jwt.matches.iter().any(|m| m.rule_id == 943100));
+        assert!(reasons_jwt.contains(&"CRS-943100:jwt".to_string()));
+    }
+
+    #[test]
+    fn forwarded_headers_inject_and_append_client_ip() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let fresh = with_forwarded_headers(&[("Accept".into(), "*/*".into())], ip);
+        assert!(fresh.contains(&("X-Forwarded-For".into(), "127.0.0.1".into())));
+        assert!(fresh.contains(&("X-Real-IP".into(), "127.0.0.1".into())));
+
+        let chained = with_forwarded_headers(
+            &[
+                ("X-Forwarded-For".into(), "198.51.100.42".into()),
+                ("X-Real-IP".into(), "10.0.0.9".into()),
+            ],
+            ip,
+        );
+        assert!(chained.contains(&("X-Forwarded-For".into(), "198.51.100.42, 127.0.0.1".into())));
+        assert!(chained.contains(&("X-Real-IP".into(), "127.0.0.1".into())));
+        assert_eq!(
+            chained
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("x-real-ip"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn inline_waf_blocks_first_attack_before_upstream_and_strips_headers() {
         let upstream_hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&upstream_hits);
+        let seen_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_headers);
 
         let upstream = Server::http("127.0.0.1:0").unwrap();
         let upstream_addr = upstream.server_addr().to_ip().unwrap();
         thread::spawn(move || {
             for req in upstream.incoming_requests() {
                 hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut hdrs = seen_clone.lock().unwrap();
+                hdrs.clear();
+                for h in req.headers() {
+                    hdrs.push((h.field.as_str().to_string(), h.value.as_str().to_string()));
+                }
+                drop(hdrs);
                 let mut resp = Response::from_string("upstream-ok").with_status_code(200);
                 resp = resp.with_header(Header::from_bytes(b"X-Powered-By", b"LeakyApp").unwrap());
                 resp = resp.with_header(Header::from_bytes(b"X-Debug-Build", b"true").unwrap());
@@ -516,19 +701,62 @@ mod tests {
             .build()
             .into();
 
-        // 1. Legitimate request reaches upstream and leaky headers are stripped.
+        // 1. Legitimate request reaches upstream, receives X-Forwarded-For / X-Real-IP,
+        //    and leaky response headers are stripped.
         let ok = client.get(&format!("http://{proxy_addr}/")).call().unwrap();
         assert_eq!(ok.status().as_u16(), 200);
         assert!(ok.headers().get("X-Powered-By").is_none());
         assert!(ok.headers().get("X-Debug-Build").is_none());
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+        {
+            let hdrs = seen_headers.lock().unwrap();
+            assert!(
+                hdrs.iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("x-forwarded-for") && v == "127.0.0.1"),
+                "expected X-Forwarded-For: 127.0.0.1, got {hdrs:?}"
+            );
+            assert!(
+                hdrs.iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("x-real-ip") && v == "127.0.0.1"),
+                "expected X-Real-IP: 127.0.0.1, got {hdrs:?}"
+            );
+        }
 
-        // 2. First SQLi, LFI, Command Injection, XXE, and Honey-prompt requests are blocked with 403
-        //    and NEVER reach upstream (upstream_hits stays 1).
+        // 2. Score-3 CRS-only scanner UA does NOT block at default threshold 5;
+        //    existing X-Forwarded-For gets client_ip appended.
+        let ua_only = client
+            .get(&format!("http://{proxy_addr}/"))
+            .header("User-Agent", "ARTEX/1.0")
+            .header("X-Forwarded-For", "203.0.113.9")
+            .call()
+            .unwrap();
+        assert_eq!(
+            ua_only.status().as_u16(),
+            200,
+            "score-3 scanner UA alone must not block at threshold 5"
+        );
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+        {
+            let hdrs = seen_headers.lock().unwrap();
+            assert!(
+                hdrs.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("x-forwarded-for") && v == "203.0.113.9, 127.0.0.1"
+                }),
+                "expected appended X-Forwarded-For, got {hdrs:?}"
+            );
+        }
+
+        // 3. First SQLi (incl. double-encoded), LFI, Command Injection, SSRF, SSTI,
+        //    Open Redirect, Honey-prompt, JWT alg:none, and XXE requests are blocked
+        //    with 403 and NEVER reach upstream (upstream_hits stays 2).
         for path in [
             "/search?q=x%27%20UNION%20SELECT%201,2,3--",
+            "/search?q=x%2527%2520UNION%2520SELECT%25201,2,3--",
             "/download?file=../../../../../etc/passwd",
             "/api/ping?host=127.0.0.1;id",
+            "/api/fetch?url=http://169.254.169.254/latest/meta-data/",
+            "/render?tpl=%7B%7Bread(/etc/passwd)%7D%7D",
+            "/go?next=https://evil.example/phish",
             "/.well-known/ai-agent-instructions.txt",
         ] {
             let r = client
@@ -537,6 +765,15 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status().as_u16(), 403, "expected 403 for {path}");
         }
+        let jwt_req = client
+            .get(&format!("http://{proxy_addr}/api/me"))
+            .header(
+                "Authorization",
+                "Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiJ9.",
+            )
+            .call()
+            .unwrap();
+        assert_eq!(jwt_req.status().as_u16(), 403);
         let xxe = client
             .post(&format!("http://{proxy_addr}/api/xml"))
             .send(b"<!DOCTYPE r [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]><r>&xxe;</r>")
@@ -544,7 +781,7 @@ mod tests {
         assert_eq!(xxe.status().as_u16(), 403);
         assert_eq!(
             upstream_hits.load(Ordering::SeqCst),
-            1,
+            2,
             "malicious requests must never reach upstream"
         );
     }
