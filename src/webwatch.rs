@@ -122,13 +122,95 @@ pub fn parse_line(line: &str) -> Option<Req> {
     })
 }
 
-/// Parses AST-style request logs: `<iso-ts> <ip|-> <METHOD> <TARGET> ua="..." ...`.
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parses an ISO-8601 / RFC3339 timestamp (e.g. `2026-12-12T15:00:00.123456+00:00`
+/// or `2026-12-12T15:00:00Z`) into Unix epoch seconds.
+pub(crate) fn parse_rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let h: i64 = s.get(11..13)?.parse().ok()?;
+    let mi: i64 = s.get(14..16)?.parse().ok()?;
+    let se: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&m)
+        || d < 1
+        || d > days_in_month(y, m)
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=60).contains(&se)
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &after_dot[digits..];
+    }
+
+    let offset_secs = if rest.eq_ignore_ascii_case("z") {
+        0i64
+    } else {
+        let sign = rest.as_bytes().first().and_then(|&c| match c {
+            b'+' => Some(1i64),
+            b'-' => Some(-1i64),
+            _ => None,
+        })?;
+        let off = &rest[1..];
+        let (oh_s, om_s) = if off.len() == 5 && off.as_bytes()[2] == b':' {
+            (&off[0..2], &off[3..5])
+        } else if off.len() == 4 {
+            (&off[0..2], &off[2..4])
+        } else {
+            return None;
+        };
+        let oh: i64 = oh_s.parse().ok()?;
+        let om: i64 = om_s.parse().ok()?;
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    };
+
+    Some(days_from_civil(y, m, d) * 86_400 + h * 3600 + mi * 60 + se.min(59) - offset_secs)
+}
+
+/// Parses AST-style request logs:
+/// `<iso-ts> <ip|-> <METHOD> <TARGET> [status=<code>] ua="..." ...`.
 fn parse_ast_line(line: &str) -> Option<Req> {
     let mut parts = line.split_whitespace();
     let ts_tok = parts.next()?;
     if ts_tok.len() < 10 || !ts_tok.as_bytes()[0..4].iter().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let ts = parse_rfc3339(ts_tok);
     let ip_tok = parts.next()?;
     let ip: IpAddr = if ip_tok == "-" {
         "127.0.0.1".parse().ok()?
@@ -143,6 +225,18 @@ fn parse_ast_line(line: &str) -> Option<Req> {
         return None;
     }
     let target = parts.next()?.to_string();
+    let mut status = 200u16;
+    for tok in parts {
+        if tok.starts_with("ua=") || tok.starts_with("body=") || tok.starts_with("flags=") {
+            break;
+        }
+        if let Some(code_str) = tok.strip_prefix("status=")
+            && let Ok(code) = code_str.parse::<u16>()
+        {
+            status = code;
+            break;
+        }
+    }
     let ua = line
         .split_once("ua=\"")
         .and_then(|(_, rest)| rest.split_once('"'))
@@ -152,9 +246,9 @@ fn parse_ast_line(line: &str) -> Option<Req> {
         ip,
         method: method.to_string(),
         target,
-        status: 200,
+        status,
         ua,
-        ts: None,
+        ts,
     })
 }
 
@@ -266,6 +360,9 @@ const INJECTION: &[&str] = &[
     "|bash",
     "{{7*7}}",
     "{{exec(",
+    "{{read(",
+    "${7*7}",
+    "#{7*7}",
     "$(",
     "/bin/sh",
     "/bin/bash",
@@ -346,6 +443,7 @@ const SCANNERS: &[&str] = &[
     "feroxbuster",
     "jaeles",
     "artex",
+    "apex",
     "scopeweaver",
     "cyberstrike",
     "norma",
@@ -1354,5 +1452,102 @@ mod tests {
         assert_eq!(o[0].ip, "198.51.100.9");
         assert_eq!(o[0].burst, 60);
         assert!(o[0].reason(T).contains("burst 60/10s"));
+    }
+
+    #[test]
+    fn parses_rfc3339_timestamps() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339("2026-12-08T01:00:00Z"), Some(1_796_691_600));
+        assert_eq!(
+            parse_rfc3339("2026-12-08T01:00:00.123456+00:00"),
+            Some(1_796_691_600)
+        );
+        assert_eq!(
+            parse_rfc3339("2026-12-08T08:00:00+07:00"),
+            Some(1_796_691_600)
+        );
+        assert_eq!(
+            parse_rfc3339("2026-12-07T20:00:00-05:00"),
+            Some(1_796_691_600)
+        );
+        assert_eq!(
+            parse_rfc3339("2028-02-29T00:00:00Z").map(|t| t % 86_400),
+            Some(0)
+        );
+        assert_eq!(parse_rfc3339("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2026-12-08T01:00:00"), None);
+        assert_eq!(parse_rfc3339("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn ast_log_extracts_status_ts_and_fires_auth_error_and_rate_bursts() {
+        let l = r#"2026-12-12T15:00:05.123456+00:00 198.51.100.25 GET /api/secret status=403 ua="APEX/1.0" body="status=500" flags=[]"#;
+        let req = parse_line(l).expect("AST line should parse");
+        assert_eq!(req.ip, "198.51.100.25".parse::<IpAddr>().unwrap());
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.target, "/api/secret");
+        assert_eq!(req.status, 403);
+        assert_eq!(req.ua, "APEX/1.0");
+        assert_eq!(req.ts, parse_rfc3339("2026-12-12T15:00:05Z"));
+        let k = classify(&req, &rules());
+        assert!(k.contains(&Kind::AuthError));
+        assert!(k.contains(&Kind::Scanner));
+
+        // Omitted status falls back to 200 while still parsing RFC3339 ts.
+        let legacy = r#"2026-12-12T15:00:05Z - GET /health ua="curl/8.0" body="" flags=[]"#;
+        let legacy_req = parse_line(legacy).unwrap();
+        assert_eq!(legacy_req.status, 200);
+        assert_eq!(legacy_req.ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(legacy_req.ts, parse_rfc3339("2026-12-12T15:00:05Z"));
+
+        // Build AST logs triggering 401/403 auth bursts, 400/404 error bursts,
+        // and 10s rate bursts (with STRICT_AI: auth=10, error=15, burst=20).
+        let mut log = String::new();
+        for i in 0..12 {
+            let st = if i % 2 == 0 { 401 } else { 403 };
+            log.push_str(&format!(
+                "2026-12-12T15:00:{i:02}.100000+00:00 198.51.100.31 GET /api/users/{i} status={st} ua=\"Mozilla/5.0\" body=\"\" flags=[]\n"
+            ));
+        }
+        for i in 0..16 {
+            let st = if i % 2 == 0 { 400 } else { 404 };
+            log.push_str(&format!(
+                "2026-12-12T15:01:{i:02}.200000+00:00 198.51.100.32 GET /missing/{i} status={st} ua=\"Mozilla/5.0\" body=\"\" flags=[]\n"
+            ));
+        }
+        for i in 0..25 {
+            let sec = i % 5;
+            log.push_str(&format!(
+                "2026-12-12T15:02:{sec:02}.300000Z 198.51.100.33 GET /items/{i} status=200 ua=\"Mozilla/5.0\" body=\"\" flags=[]\n"
+            ));
+        }
+        // Legitimate slow user must not be flagged.
+        for i in 0..4 {
+            log.push_str(&format!(
+                "2026-12-12T15:03:{:02}Z 203.0.113.99 GET /page/{i} status=200 ua=\"Mozilla/5.0\" body=\"\" flags=[]\n",
+                i * 15
+            ));
+        }
+
+        let found = offenders(&log, Thresholds::STRICT_AI, &rules());
+        let auth = found
+            .iter()
+            .find(|o| o.ip == "198.51.100.31")
+            .expect("auth burst offender");
+        assert_eq!(auth.auth, 12);
+
+        let err = found
+            .iter()
+            .find(|o| o.ip == "198.51.100.32")
+            .expect("error burst offender");
+        assert_eq!(err.error, 16);
+
+        let burst = found
+            .iter()
+            .find(|o| o.ip == "198.51.100.33")
+            .expect("rate burst offender");
+        assert_eq!(burst.burst, 25);
+
+        assert!(found.iter().all(|o| o.ip != "203.0.113.99"));
     }
 }

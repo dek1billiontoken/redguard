@@ -4,10 +4,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::{correlate, crs, enforce};
+
 pub const DEFAULT_LOCAL_CONFIG: &str = "redguard.toml";
 pub const DEFAULT_SYSTEM_CONFIG: &str = "/etc/redguard/redguard.toml";
 
+pub const DEFAULT_PROXY_LISTEN: &str = "127.0.0.1:8080";
+pub const DEFAULT_HUB_LISTEN: &str = "127.0.0.1:8787";
+pub const DEFAULT_HUB_MAX_STATE_BYTES: u64 = 52_428_800;
+pub const DEFAULT_HUB_RETENTION_SECS: u64 = 604_800;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RedguardConfig {
     pub enforce: bool,
     pub strict_ai: bool,
@@ -30,6 +38,27 @@ pub struct RedguardConfig {
 
     pub web_listen: String,
     pub web_root: String,
+
+    pub proxy_listen: String,
+    pub proxy_upstream: String,
+    pub proxy_strip_headers: bool,
+    pub proxy_anomaly_threshold: u32,
+
+    pub proc_watch_parents: Vec<String>,
+    pub proc_watch_allow_cmd: Vec<String>,
+    pub proc_watch_signal: String,
+
+    pub correlate_inputs: Vec<String>,
+    pub correlate_window_secs: u64,
+
+    pub kernel_watch_source: String,
+    pub kernel_watch_signal: String,
+
+    pub hub_listen: String,
+    pub hub_state: String,
+    pub hub_window_secs: u64,
+    pub hub_max_state_bytes: u64,
+    pub hub_retention_secs: u64,
 }
 
 impl Default for RedguardConfig {
@@ -52,7 +81,31 @@ impl Default for RedguardConfig {
             fim_paths: vec!["/var/www".to_string()],
             web_listen: "127.0.0.1:8765".to_string(),
             web_root: "/var/www".to_string(),
+            proxy_listen: DEFAULT_PROXY_LISTEN.to_string(),
+            proxy_upstream: String::new(),
+            proxy_strip_headers: true,
+            proxy_anomaly_threshold: crs::DEFAULT_ANOMALY_THRESHOLD,
+            proc_watch_parents: Vec::new(),
+            proc_watch_allow_cmd: Vec::new(),
+            proc_watch_signal: "stop".to_string(),
+            correlate_inputs: Vec::new(),
+            correlate_window_secs: correlate::DEFAULT_WINDOW_SECS,
+            kernel_watch_source: String::new(),
+            kernel_watch_signal: "stop".to_string(),
+            hub_listen: DEFAULT_HUB_LISTEN.to_string(),
+            hub_state: String::new(),
+            hub_window_secs: correlate::DEFAULT_WINDOW_SECS,
+            hub_max_state_bytes: DEFAULT_HUB_MAX_STATE_BYTES,
+            hub_retention_secs: DEFAULT_HUB_RETENTION_SECS,
         }
+    }
+}
+
+pub fn parse_signal(s: &str) -> enforce::Signal {
+    if s.eq_ignore_ascii_case("kill") {
+        enforce::Signal::Kill
+    } else {
+        enforce::Signal::Stop
     }
 }
 
@@ -112,6 +165,50 @@ impl RedguardConfig {
         out.push_str("\n[web]\n");
         out.push_str(&format!("listen = {}\n", fmt_str(&self.web_listen)));
         out.push_str(&format!("web_root = {}\n", fmt_str(&self.web_root)));
+
+        out.push_str("\n[proxy]\n");
+        out.push_str(&format!("listen = {}\n", fmt_str(&self.proxy_listen)));
+        out.push_str(&format!("upstream = {}\n", fmt_str(&self.proxy_upstream)));
+        out.push_str(&format!("strip_headers = {}\n", self.proxy_strip_headers));
+        out.push_str(&format!(
+            "anomaly_threshold = {}\n",
+            self.proxy_anomaly_threshold
+        ));
+
+        out.push_str("\n[proc_watch]\n");
+        out.push_str(&format!(
+            "parents = {}\n",
+            fmt_str_array(&self.proc_watch_parents)
+        ));
+        out.push_str(&format!(
+            "allow_cmd = {}\n",
+            fmt_str_array(&self.proc_watch_allow_cmd)
+        ));
+        out.push_str(&format!("signal = {}\n", fmt_str(&self.proc_watch_signal)));
+
+        out.push_str("\n[correlate]\n");
+        out.push_str(&format!(
+            "inputs = {}\n",
+            fmt_str_array(&self.correlate_inputs)
+        ));
+        out.push_str(&format!("window_secs = {}\n", self.correlate_window_secs));
+
+        out.push_str("\n[kernel_watch]\n");
+        out.push_str(&format!(
+            "source = {}\n",
+            fmt_str(&self.kernel_watch_source)
+        ));
+        out.push_str(&format!(
+            "signal = {}\n",
+            fmt_str(&self.kernel_watch_signal)
+        ));
+
+        out.push_str("\n[hub]\n");
+        out.push_str(&format!("listen = {}\n", fmt_str(&self.hub_listen)));
+        out.push_str(&format!("state = {}\n", fmt_str(&self.hub_state)));
+        out.push_str(&format!("window_secs = {}\n", self.hub_window_secs));
+        out.push_str(&format!("max_state_bytes = {}\n", self.hub_max_state_bytes));
+        out.push_str(&format!("retention_secs = {}\n", self.hub_retention_secs));
         out
     }
 
@@ -160,6 +257,53 @@ impl RedguardConfig {
 
                 ("web", "listen") => cfg.web_listen = parse_str(val, idx + 1)?,
                 ("web", "web_root") => cfg.web_root = parse_str(val, idx + 1)?,
+
+                ("proxy", "listen") => cfg.proxy_listen = parse_str(val, idx + 1)?,
+                ("proxy", "upstream") => cfg.proxy_upstream = parse_str(val, idx + 1)?,
+                ("proxy", "strip_headers") => cfg.proxy_strip_headers = parse_bool(val, idx + 1)?,
+                ("proxy", "anomaly_threshold") => {
+                    cfg.proxy_anomaly_threshold = val
+                        .parse::<u32>()
+                        .with_context(|| format!("line {}: invalid integer {val}", idx + 1))?;
+                }
+
+                ("proc_watch", "parents") => {
+                    cfg.proc_watch_parents = parse_str_array(val, idx + 1)?
+                }
+                ("proc_watch", "allow_cmd") => {
+                    cfg.proc_watch_allow_cmd = parse_str_array(val, idx + 1)?
+                }
+                ("proc_watch", "signal") => cfg.proc_watch_signal = parse_signal_str(val, idx + 1)?,
+
+                ("correlate", "inputs") => cfg.correlate_inputs = parse_str_array(val, idx + 1)?,
+                ("correlate", "window_secs") => {
+                    cfg.correlate_window_secs = val
+                        .parse::<u64>()
+                        .with_context(|| format!("line {}: invalid integer {val}", idx + 1))?;
+                }
+
+                ("kernel_watch", "source") => cfg.kernel_watch_source = parse_str(val, idx + 1)?,
+                ("kernel_watch", "signal") => {
+                    cfg.kernel_watch_signal = parse_signal_str(val, idx + 1)?
+                }
+
+                ("hub", "listen") => cfg.hub_listen = parse_str(val, idx + 1)?,
+                ("hub", "state") => cfg.hub_state = parse_str(val, idx + 1)?,
+                ("hub", "window_secs") => {
+                    cfg.hub_window_secs = val
+                        .parse::<u64>()
+                        .with_context(|| format!("line {}: invalid integer {val}", idx + 1))?;
+                }
+                ("hub", "max_state_bytes") => {
+                    cfg.hub_max_state_bytes = val
+                        .parse::<u64>()
+                        .with_context(|| format!("line {}: invalid integer {val}", idx + 1))?;
+                }
+                ("hub", "retention_secs") => {
+                    cfg.hub_retention_secs = val
+                        .parse::<u64>()
+                        .with_context(|| format!("line {}: invalid integer {val}", idx + 1))?;
+                }
                 _ => {}
             }
         }
@@ -307,6 +451,15 @@ fn parse_str(val: &str, line: usize) -> Result<String> {
     Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"))
 }
 
+fn parse_signal_str(val: &str, line: usize) -> Result<String> {
+    let s = parse_str(val, line)?.to_ascii_lowercase();
+    if matches!(s.as_str(), "stop" | "kill") {
+        Ok(s)
+    } else {
+        bail!("line {line}: expected \"stop\" or \"kill\", got \"{s}\"");
+    }
+}
+
 fn parse_str_array(val: &str, line: usize) -> Result<Vec<String>> {
     let v = val.trim();
     if !(v.starts_with('[') && v.ends_with(']')) {
@@ -375,11 +528,154 @@ mod tests {
             honeypot_paths: vec!["/admin-backup".into(), "/.env.bak".into()],
             ssh_journal: true,
             ssh_threshold: 3,
+            proxy_listen: "0.0.0.0:8088".into(),
+            proxy_upstream: "http://127.0.0.1:3000".into(),
+            proxy_strip_headers: false,
+            proxy_anomaly_threshold: 7,
+            proc_watch_parents: vec!["ast".into(), "node".into()],
+            proc_watch_allow_cmd: vec!["/usr/bin/healthcheck".into()],
+            proc_watch_signal: "kill".into(),
+            correlate_inputs: vec!["logs/proxy.jsonl".into(), "logs/enforce.jsonl".into()],
+            correlate_window_secs: 600,
+            kernel_watch_source: "/sys/kernel/tracing/trace_pipe".into(),
+            kernel_watch_signal: "kill".into(),
+            hub_listen: "127.0.0.1:8788".into(),
+            hub_state: "/var/lib/redguard/hub.jsonl".into(),
+            hub_window_secs: 450,
+            hub_max_state_bytes: 104_857_600,
+            hub_retention_secs: 1_209_600,
             ..Default::default()
         };
         let toml = cfg.to_toml();
         let parsed = RedguardConfig::parse(&toml).unwrap();
         assert_eq!(cfg, parsed);
+    }
+
+    #[test]
+    fn parses_minimal_legacy_ast_toml_with_new_section_defaults() {
+        let legacy_toml = r#"
+# RedGuard configuration for AST (Attack Surface Testbed)
+
+[general]
+enforce = false
+strict_ai = true
+allow = ["127.0.0.1/8"]
+audit_log = "logs/redguard-enforce.jsonl"
+webhook = ""
+
+[web_watch]
+log = "logs/requests.log"
+honeypot_paths = ["/admin-backup", "/.env.bak"]
+honey_prompts = true
+upload_dirs = ["/uploads/"]
+login_paths = ["/login"]
+
+[ssh_watch]
+log = "/var/log/auth.log"
+journal = false
+threshold = 5
+
+[fim]
+baseline = "logs/fim.json"
+paths = ["public"]
+
+[web]
+listen = "127.0.0.1:8765"
+web_root = "public"
+"#;
+        let cfg = RedguardConfig::parse(legacy_toml).unwrap();
+        assert_eq!(cfg.audit_log, "logs/redguard-enforce.jsonl");
+        assert_eq!(cfg.web_log, "logs/requests.log");
+        assert_eq!(cfg.fim_baseline, "logs/fim.json");
+        assert_eq!(cfg.fim_paths, vec!["public"]);
+
+        // New optional sections keep sensible defaults.
+        assert_eq!(cfg.proxy_listen, "127.0.0.1:8080");
+        assert_eq!(cfg.proxy_upstream, "");
+        assert!(cfg.proxy_strip_headers);
+        assert_eq!(cfg.proxy_anomaly_threshold, 5);
+
+        assert!(cfg.proc_watch_parents.is_empty());
+        assert!(cfg.proc_watch_allow_cmd.is_empty());
+        assert_eq!(cfg.proc_watch_signal, "stop");
+
+        assert!(cfg.correlate_inputs.is_empty());
+        assert_eq!(cfg.correlate_window_secs, 300);
+
+        assert_eq!(cfg.kernel_watch_source, "");
+        assert_eq!(cfg.kernel_watch_signal, "stop");
+
+        assert_eq!(cfg.hub_listen, "127.0.0.1:8787");
+        assert_eq!(cfg.hub_state, "");
+        assert_eq!(cfg.hub_window_secs, 300);
+        assert_eq!(cfg.hub_max_state_bytes, 52_428_800);
+        assert_eq!(cfg.hub_retention_secs, 604_800);
+    }
+
+    #[test]
+    fn parses_full_toml_with_proxy_and_runtime_sections() {
+        let full_toml = r#"
+[general]
+enforce = true
+strict_ai = true
+allow = ["10.0.0.0/8"]
+audit_log = "/var/log/rg-audit.jsonl"
+webhook = "https://hooks.example.com/rg"
+
+[proxy]
+listen = "127.0.0.1:9080"
+upstream = "http://127.0.0.1:3000"
+strip_headers = true
+anomaly_threshold = 4
+
+[proc_watch]
+parents = ["ast", "uvicorn"]
+allow_cmd = ["python -m health"]
+signal = "kill"
+
+[correlate]
+inputs = ["logs/proxy.jsonl", "logs/web.jsonl"]
+window_secs = 900
+
+[kernel_watch]
+source = "/var/log/audit/audit.log"
+signal = "stop"
+
+[hub]
+listen = "127.0.0.1:8787"
+state = "logs/hub-state.jsonl"
+window_secs = 180
+max_state_bytes = 52428800
+retention_secs = 604800
+"#;
+        let cfg = RedguardConfig::parse(full_toml).unwrap();
+        assert!(cfg.enforce);
+        assert_eq!(cfg.proxy_listen, "127.0.0.1:9080");
+        assert_eq!(cfg.proxy_upstream, "http://127.0.0.1:3000");
+        assert!(cfg.proxy_strip_headers);
+        assert_eq!(cfg.proxy_anomaly_threshold, 4);
+        assert_eq!(cfg.proc_watch_parents, vec!["ast", "uvicorn"]);
+        assert_eq!(cfg.proc_watch_allow_cmd, vec!["python -m health"]);
+        assert_eq!(parse_signal(&cfg.proc_watch_signal), enforce::Signal::Kill);
+        assert_eq!(
+            cfg.correlate_inputs,
+            vec!["logs/proxy.jsonl", "logs/web.jsonl"]
+        );
+        assert_eq!(cfg.correlate_window_secs, 900);
+        assert_eq!(cfg.kernel_watch_source, "/var/log/audit/audit.log");
+        assert_eq!(
+            parse_signal(&cfg.kernel_watch_signal),
+            enforce::Signal::Stop
+        );
+        assert_eq!(cfg.hub_listen, "127.0.0.1:8787");
+        assert_eq!(cfg.hub_state, "logs/hub-state.jsonl");
+        assert_eq!(cfg.hub_window_secs, 180);
+        assert_eq!(cfg.hub_max_state_bytes, 52_428_800);
+        assert_eq!(cfg.hub_retention_secs, 604_800);
+
+        // Invalid signal fails cleanly.
+        let bad = "[proc_watch]\nsignal = \"explode\"\n";
+        assert!(RedguardConfig::parse(bad).is_err());
     }
 
     #[test]
