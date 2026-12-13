@@ -2,21 +2,34 @@
 //!
 //! Sits in front of an upstream web application and inspects every incoming
 //! HTTP request (path, query, headers, and bounded request body) *before*
-//! forwarding. In report-only mode (default) it logs and forwards; with
-//! `--enforce` it blocks malicious requests immediately on the first hit with
-//! `403 Forbidden` so payloads never reach the application.
+//! forwarding, plus optional stateful rate-burst / IDOR enumeration guards,
+//! upstream response DLP leak inspection, and live event streaming to
+//! `redguard hub`. In report-only mode (default) it logs and forwards; with
+//! `--enforce` it blocks malicious requests or leaked responses immediately
+//! with `403 Forbidden`.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
-use crate::{crs, enforce, notify, self_check, webwatch};
+use crate::{ai_guard, crs, enforce, evasion, notify, self_check, webwatch};
+
+pub const DEFAULT_RATE_LIMIT_10S: usize = 60;
+pub const DEFAULT_IDOR_THRESHOLD: usize = 5;
+pub const DEFAULT_RESPONSE_GUARD: bool = true;
 
 const MAX_INSPECT_BODY_BYTES: usize = 512 * 1024;
+const RATE_WINDOW: Duration = Duration::from_secs(10);
+const IDOR_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_STATE_KEYS: usize = 4096;
+const HUB_QUEUE_CAPACITY: usize = 256;
 
 const BODY_XXE: &[&str] = &[
     "<!entity",
@@ -55,6 +68,12 @@ pub struct Config {
     pub upstream: String,
     pub strip_headers: bool,
     pub anomaly_threshold: u32,
+    pub rate_limit_10s: usize,
+    pub idor_threshold: usize,
+    pub response_guard: bool,
+    pub hub_url: Option<String>,
+    pub hub_token: Option<String>,
+    pub host_id: String,
     pub json: bool,
     pub webhook: Option<String>,
     pub enforce: enforce::Opts,
@@ -69,6 +88,210 @@ pub struct ProxyEvent {
     pub crs_score: u32,
     pub crs_rule_ids: Vec<u32>,
     pub blocked: bool,
+}
+
+/// Thread-safe sliding-window state for per-IP request rate bursts (10s) and
+/// numeric-ID path enumeration / IDOR scraping (60s).
+#[derive(Debug, Default)]
+pub struct ProxyState {
+    rate_windows: HashMap<IpAddr, VecDeque<Instant>>,
+    idor_windows: HashMap<(IpAddr, String), HashMap<String, Instant>>,
+    pub fuzz_tracker: evasion::FuzzTracker,
+    pub cross_ip: evasion::CrossIpTracker,
+    pub ai_overlay: ai_guard::DynamicOverlay,
+}
+
+impl ProxyState {
+    pub fn check_request(
+        &mut self,
+        ip: IpAddr,
+        target: &str,
+        rate_limit_10s: usize,
+        idor_threshold: usize,
+        now: Instant,
+    ) -> Vec<String> {
+        let mut reasons = Vec::new();
+
+        if rate_limit_10s > 0 {
+            if self.rate_windows.len() >= MAX_TRACKED_STATE_KEYS
+                && !self.rate_windows.contains_key(&ip)
+            {
+                self.rate_windows.retain(|_, q| {
+                    while q
+                        .front()
+                        .is_some_and(|&t| now.saturating_duration_since(t) >= RATE_WINDOW)
+                    {
+                        q.pop_front();
+                    }
+                    !q.is_empty()
+                });
+            }
+            let q = self.rate_windows.entry(ip).or_default();
+            while q
+                .front()
+                .is_some_and(|&t| now.saturating_duration_since(t) >= RATE_WINDOW)
+            {
+                q.pop_front();
+            }
+            q.push_back(now);
+            if q.len() > rate_limit_10s {
+                reasons.push("rate-limit".to_string());
+            }
+        }
+
+        if idor_threshold > 0
+            && let Some((template, id_val)) = normalize_idor_path(target)
+        {
+            let key = (ip, template);
+            if self.idor_windows.len() >= MAX_TRACKED_STATE_KEYS
+                && !self.idor_windows.contains_key(&key)
+            {
+                self.idor_windows.retain(|_, ids| {
+                    ids.retain(|_, ts| now.saturating_duration_since(*ts) < IDOR_WINDOW);
+                    !ids.is_empty()
+                });
+            }
+            let entry = self.idor_windows.entry(key).or_default();
+            entry.retain(|_, ts| now.saturating_duration_since(*ts) < IDOR_WINDOW);
+            entry.insert(id_val, now);
+            if entry.len() >= idor_threshold {
+                reasons.push("idor-enum".to_string());
+            }
+        }
+
+        reasons
+    }
+}
+
+/// Normalizes paths with numeric segments (e.g. `/api/users/1` ->
+/// `("/api/users/{id}", "1")`) for IDOR enumeration detection.
+pub fn normalize_idor_path(target: &str) -> Option<(String, String)> {
+    let path = target.split('?').next().unwrap_or(target);
+    let mut template_parts = Vec::new();
+    let mut ids = Vec::new();
+    for seg in path.split('/') {
+        if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+            template_parts.push("{id}");
+            ids.push(seg);
+        } else {
+            template_parts.push(seg);
+        }
+    }
+    if ids.is_empty() {
+        None
+    } else {
+        Some((template_parts.join("/"), ids.join("/")))
+    }
+}
+
+fn has_aws_access_key(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, _) in text.match_indices("AKIA") {
+        if let Some(suffix) = bytes.get(idx + 4..idx + 20)
+            && suffix
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspects an upstream response body (up to 512 KiB, UTF-8 lossy) for
+/// high-confidence sensitive data leaks (DLP).
+pub fn detect_response_dlp(body: &[u8]) -> Option<&'static str> {
+    if body.is_empty() {
+        return None;
+    }
+    let bounded = &body[..body.len().min(MAX_INSPECT_BODY_BYTES)];
+    let text = String::from_utf8_lossy(bounded);
+    if text.contains("root:x:0:0:") || text.contains("nobody:x:65534:") {
+        return Some("unix-passwd-leak");
+    }
+    if has_aws_access_key(&text) {
+        return Some("aws-access-key-leak");
+    }
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return Some("private-key-leak");
+    }
+    if text.contains("uid=0(root)")
+        || (text.contains("uid=") && text.contains("gid=") && text.contains("groups="))
+    {
+        return Some("cmd-output-leak");
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("ssn") && lower.contains("api_key") {
+        return Some("pii-secret-dump");
+    }
+    None
+}
+
+pub fn default_host_id() -> String {
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "redguard-proxy".to_string()
+}
+
+/// Non-blocking, bounded background streamer forwarding `ProxyEvent`s to
+/// `<hub_url>/api/v1/ingest` without ever stalling or crashing request handling.
+#[derive(Clone)]
+struct HubStreamer {
+    tx: mpsc::SyncSender<serde_json::Value>,
+    host_id: String,
+}
+
+impl HubStreamer {
+    fn spawn(hub_url: &str, hub_token: Option<String>, host_id: String) -> Self {
+        let endpoint = format!("{}/api/v1/ingest", hub_url.trim_end_matches('/'));
+        let token = hub_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let (tx, rx) = mpsc::sync_channel::<serde_json::Value>(HUB_QUEUE_CAPACITY);
+        thread::spawn(move || {
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(2)))
+                .build()
+                .into();
+            while let Ok(payload) = rx.recv() {
+                let mut req = agent.post(&endpoint);
+                if let Some(ref tok) = token {
+                    req = req.header("Authorization", &format!("Bearer {tok}"));
+                }
+                let _ = req.send_json(&payload);
+            }
+        });
+        Self { tx, host_id }
+    }
+
+    fn emit(&self, event: &ProxyEvent) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let payload = serde_json::json!({
+            "host": self.host_id,
+            "events": [
+                {
+                    "source": "proxy",
+                    "ts": ts,
+                    "ip": event.client_ip,
+                    "reasons": event.reasons,
+                    "target": event.target,
+                    "blocked": event.blocked,
+                    "crs_score": event.crs_score,
+                }
+            ]
+        });
+        let _ = self.tx.try_send(payload);
+    }
 }
 
 /// Inspects an incoming request (URL, UA, and body) for direct non-CRS WAF hits
@@ -103,6 +326,12 @@ pub fn inspect_request(
             )
         })
         .map(|k| k.name().to_string())
+        .filter(|name| {
+            !(name == "api-recon"
+                && method.eq_ignore_ascii_case("POST")
+                && target.split('?').next() == Some("/graphql")
+                && !body.is_empty())
+        })
         .collect();
 
     if !body.is_empty() {
@@ -147,14 +376,27 @@ fn evaluate_request(
     body: &[u8],
     rules: &webwatch::Rules,
     anomaly_threshold: u32,
-) -> (bool, Vec<String>, crs::CrsEvaluation) {
+) -> (
+    bool,
+    Vec<String>,
+    crs::CrsEvaluation,
+    Vec<evasion::EvasionFinding>,
+) {
     let direct_reasons = inspect_request(ip, method, target, ua, body, rules);
-    let decoded_once = webwatch::percent_decode(target);
-    let decoded_target = webwatch::percent_decode(&decoded_once);
+    // 3-round percent-decode + SQL inline/version comment stripping + Unicode fullwidth folding.
+    let normalized_target = evasion::normalize_evasion(target);
     let crs_eval =
-        crs::evaluate_with_headers(&decoded_target, ua, headers, body, anomaly_threshold);
+        crs::evaluate_with_headers(&normalized_target, ua, headers, body, anomaly_threshold);
 
-    let triggered = !direct_reasons.is_empty() || crs_eval.exceeded;
+    let body_str = String::from_utf8_lossy(body);
+    let evasion_findings = evasion::inspect_request_stateless(
+        target,
+        headers,
+        &body_str,
+        &evasion::GraphqlLimits::default(),
+    );
+
+    let triggered = !direct_reasons.is_empty() || crs_eval.exceeded || !evasion_findings.is_empty();
     let mut reasons = direct_reasons;
     for m in &crs_eval.matches {
         let tag = format!("CRS-{}:{}", m.rule_id, m.category);
@@ -162,7 +404,12 @@ fn evaluate_request(
             reasons.push(tag);
         }
     }
-    (triggered, reasons, crs_eval)
+    for ef in &evasion_findings {
+        if !reasons.contains(&ef.tag) {
+            reasons.push(ef.tag.clone());
+        }
+    }
+    (triggered, reasons, crs_eval, evasion_findings)
 }
 
 fn should_strip_response_header(name: &str) -> bool {
@@ -307,11 +554,59 @@ fn forward_request(
     })
 }
 
+fn emit_proxy_event(
+    cfg: &Config,
+    event: &ProxyEvent,
+    sev: &str,
+    hub_streamer: Option<&HubStreamer>,
+) {
+    if cfg.json {
+        if let Ok(line) = serde_json::to_string(event) {
+            println!("{line}");
+        }
+    } else {
+        let action = if event.blocked { "BLOCKED" } else { "DETECT " };
+        eprintln!(
+            "{action}   {} {} {} ({})",
+            event.client_ip,
+            event.method,
+            event.target,
+            event.reasons.join(", ")
+        );
+    }
+    notify::send(
+        cfg.webhook.as_deref(),
+        "proxy-waf",
+        sev,
+        &event.client_ip,
+        &format!(
+            "{} {} [{}]",
+            event.method,
+            event.target,
+            event.reasons.join(", ")
+        ),
+        event.blocked,
+        cfg.enforce.dry_run,
+    );
+    if let Some(hub) = hub_streamer {
+        hub.emit(event);
+    }
+}
+
+fn apply_clean_server_header<R: Read>(mut resp: Response<R>, strip_headers: bool) -> Response<R> {
+    if strip_headers && let Ok(h) = Header::from_bytes(b"Server", b"redguard") {
+        resp = resp.with_header(h);
+    }
+    resp
+}
+
 fn handle_one(
     mut req: tiny_http::Request,
     cfg: &Config,
     rules: &webwatch::Rules,
     agent: &ureq::Agent,
+    state: &Arc<Mutex<ProxyState>>,
+    hub_streamer: Option<&HubStreamer>,
 ) {
     let client_ip = req
         .remote_addr()
@@ -343,7 +638,31 @@ fn handle_one(
         .take(MAX_INSPECT_BODY_BYTES as u64)
         .read_to_end(&mut body);
 
-    let (triggered, reasons, crs_eval) = evaluate_request(
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let client_ip_str = client_ip.to_string();
+
+    let (mut stateful_reasons, overlay_hit) = {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let sr = st.check_request(
+            client_ip,
+            &target,
+            cfg.rate_limit_10s,
+            cfg.idor_threshold,
+            Instant::now(),
+        );
+        let ov = st
+            .ai_overlay
+            .check_request(&client_ip_str, &target, now_unix);
+        (sr, ov)
+    };
+    if overlay_hit.is_some() {
+        stateful_reasons.push("ai-guard-overlay".to_string());
+    }
+
+    let (mut triggered, mut reasons, crs_eval, evasion_findings) = evaluate_request(
         client_ip,
         method.as_str(),
         &target,
@@ -353,31 +672,56 @@ fn handle_one(
         rules,
         cfg.anomaly_threshold,
     );
+
+    // Cross-IP session fingerprint & distributed rotation tracking.
+    let fp = evasion::SessionFingerprint::from_headers(&inspect_headers);
+    let mut stage = evasion::classify_stage(&evasion_findings);
+    if stage == evasion::AttackStage::Benign && (triggered || !stateful_reasons.is_empty()) {
+        stage = evasion::AttackStage::Probe;
+    }
+    let rotation = {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cross_ip.record(&fp, &client_ip_str, stage, now_unix)
+    };
+    if rotation.flagged {
+        stateful_reasons.push("distributed-rotation".to_string());
+    }
+
+    if !stateful_reasons.is_empty() {
+        triggered = true;
+        for r in stateful_reasons {
+            if !reasons.contains(&r) {
+                reasons.push(r);
+            }
+        }
+    }
+
+    let mut rule_ids: Vec<u32> = crs_eval.matches.iter().map(|m| m.rule_id).collect();
+    for ef in &evasion_findings {
+        if !rule_ids.contains(&ef.rule_id) {
+            rule_ids.push(ef.rule_id);
+        }
+    }
+    if let Some(ref rf) = rotation.finding
+        && !rule_ids.contains(&rf.rule_id)
+    {
+        rule_ids.push(rf.rule_id);
+    }
+    let total_score = crs_eval
+        .total_score
+        .saturating_add(evasion_findings.iter().map(|ef| ef.score).sum::<u32>());
+
     if triggered {
         let blocked = cfg.enforce.enforce && !cfg.enforce.dry_run;
         let event = ProxyEvent {
-            client_ip: client_ip.to_string(),
+            client_ip: client_ip_str.clone(),
             method: method.as_str().to_string(),
             target: target.clone(),
             reasons: reasons.clone(),
-            crs_score: crs_eval.total_score,
-            crs_rule_ids: crs_eval.matches.iter().map(|m| m.rule_id).collect(),
+            crs_score: total_score,
+            crs_rule_ids: rule_ids,
             blocked,
         };
-        if cfg.json {
-            if let Ok(line) = serde_json::to_string(&event) {
-                println!("{line}");
-            }
-        } else {
-            let action = if blocked { "BLOCKED" } else { "DETECT " };
-            eprintln!(
-                "{action}   {} {} {} ({})",
-                event.client_ip,
-                event.method,
-                event.target,
-                reasons.join(", ")
-            );
-        }
         let sev = if reasons
             .iter()
             .any(|r| r == "honeypot" || r == "webshell" || r == "webshell-upload")
@@ -386,20 +730,12 @@ fn handle_one(
         } else {
             "high"
         };
-        notify::send(
-            cfg.webhook.as_deref(),
-            "proxy-waf",
-            sev,
-            &event.client_ip,
-            &format!("{} {} [{}]", event.method, event.target, reasons.join(", ")),
-            blocked,
-            cfg.enforce.dry_run,
-        );
+        emit_proxy_event(cfg, &event, sev, hub_streamer);
         if blocked {
             let body_json = serde_json::json!({
                 "error": "blocked by redguard inline WAF",
                 "reasons": reasons,
-                "crs_score": crs_eval.total_score,
+                "crs_score": event.crs_score,
                 "crs_rule_ids": event.crs_rule_ids,
             })
             .to_string();
@@ -407,6 +743,7 @@ fn handle_one(
             if let Ok(h) = Header::from_bytes(b"Content-Type", b"application/json") {
                 resp = resp.with_header(h);
             }
+            resp = apply_clean_server_header(resp, cfg.strip_headers);
             let _ = req.respond(resp);
             return;
         }
@@ -427,17 +764,76 @@ fn handle_one(
             headers,
             body: out_body,
         }) => {
+            if cfg.response_guard && detect_response_dlp(&out_body).is_some() {
+                let blocked = cfg.enforce.enforce && !cfg.enforce.dry_run;
+                let event = ProxyEvent {
+                    client_ip: client_ip.to_string(),
+                    method: method.as_str().to_string(),
+                    target: target.clone(),
+                    reasons: vec!["response-dlp".to_string()],
+                    crs_score: 0,
+                    crs_rule_ids: Vec::new(),
+                    blocked,
+                };
+                emit_proxy_event(cfg, &event, "critical", hub_streamer);
+                if blocked {
+                    let body_json = serde_json::json!({
+                        "error": "blocked by redguard response guard",
+                        "reasons": ["response-dlp"],
+                    })
+                    .to_string();
+                    let mut resp =
+                        Response::from_string(body_json).with_status_code(StatusCode(403));
+                    if let Ok(h) = Header::from_bytes(b"Content-Type", b"application/json") {
+                        resp = resp.with_header(h);
+                    }
+                    resp = apply_clean_server_header(resp, cfg.strip_headers);
+                    let _ = req.respond(resp);
+                    return;
+                }
+            }
+
+            let endpoint_tpl = evasion::normalize_endpoint_template(&target);
+            let fuzz_verdict = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.fuzz_tracker.record(
+                    &client_ip_str,
+                    &endpoint_tpl,
+                    now_unix,
+                    status,
+                    out_body.len(),
+                    status >= 400,
+                )
+            };
+            if fuzz_verdict.flagged {
+                let event = ProxyEvent {
+                    client_ip: client_ip_str.clone(),
+                    method: method.as_str().to_string(),
+                    target: target.clone(),
+                    reasons: vec!["adaptive-fuzz".to_string()],
+                    crs_score: 5,
+                    crs_rule_ids: vec![evasion::RULE_ADAPTIVE_FUZZ],
+                    blocked: false,
+                };
+                emit_proxy_event(cfg, &event, "high", hub_streamer);
+                if cfg.enforce.enforce && !cfg.enforce.dry_run && fuzz_verdict.tarpit_ms > 0 {
+                    thread::sleep(Duration::from_millis(fuzz_verdict.tarpit_ms.min(2000)));
+                }
+            }
+
             let mut resp = Response::from_data(out_body).with_status_code(StatusCode(status));
             for (k, v) in headers {
                 if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
                     resp = resp.with_header(h);
                 }
             }
+            resp = apply_clean_server_header(resp, cfg.strip_headers);
             let _ = req.respond(resp);
         }
         Err(e) => {
             eprintln!("WARN      upstream error for {target}: {e:#}");
-            let resp = Response::from_string("Bad Gateway").with_status_code(StatusCode(502));
+            let mut resp = Response::from_string("Bad Gateway").with_status_code(StatusCode(502));
+            resp = apply_clean_server_header(resp, cfg.strip_headers);
             let _ = req.respond(resp);
         }
     }
@@ -450,6 +846,24 @@ pub fn serve(cfg: Config, rules: webwatch::Rules) -> Result<u8> {
     if let Some(u) = cfg.webhook.as_deref() {
         notify::validate(u)?;
     }
+    let hub_streamer = if let Some(ref hub_url) = cfg.hub_url {
+        let trimmed = hub_url.trim();
+        if !trimmed.is_empty() {
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                bail!("--hub-url must start with http:// or https://");
+            }
+            Some(HubStreamer::spawn(
+                trimmed,
+                cfg.hub_token.clone(),
+                cfg.host_id.clone(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let server = Server::http(&cfg.listen)
         .map_err(|e| anyhow::anyhow!("binding proxy on {}: {e}", cfg.listen))?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -457,6 +871,7 @@ pub fn serve(cfg: Config, rules: webwatch::Rules) -> Result<u8> {
         .timeout_global(Some(Duration::from_secs(15)))
         .build()
         .into();
+    let state = Arc::new(Mutex::new(ProxyState::default()));
 
     let exe_path = std::env::current_exe().ok();
     let exe_sha256 = exe_path
@@ -465,8 +880,16 @@ pub fn serve(cfg: Config, rules: webwatch::Rules) -> Result<u8> {
     let mut last_self_check = Instant::now();
 
     eprintln!(
-        "redguard inline WAF listening on http://{} -> {} (enforce={}, strip_headers={}, anomaly_threshold={})",
-        cfg.listen, cfg.upstream, cfg.enforce.enforce, cfg.strip_headers, cfg.anomaly_threshold
+        "redguard inline WAF listening on http://{} -> {} (enforce={}, strip_headers={}, anomaly_threshold={}, rate_limit_10s={}, idor_threshold={}, response_guard={}, hub={})",
+        cfg.listen,
+        cfg.upstream,
+        cfg.enforce.enforce,
+        cfg.strip_headers,
+        cfg.anomaly_threshold,
+        cfg.rate_limit_10s,
+        cfg.idor_threshold,
+        cfg.response_guard,
+        hub_streamer.is_some()
     );
 
     for req in server.incoming_requests() {
@@ -491,7 +914,7 @@ pub fn serve(cfg: Config, rules: webwatch::Rules) -> Result<u8> {
                 );
             }
         }
-        handle_one(req, &cfg, &rules, &agent);
+        handle_one(req, &cfg, &rules, &agent, &state, hub_streamer.as_ref());
     }
     Ok(0)
 }
@@ -499,11 +922,31 @@ pub fn serve(cfg: Config, rules: webwatch::Rules) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    };
-    use std::thread;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_config(listen: String, upstream: String) -> Config {
+        Config {
+            listen,
+            upstream,
+            strip_headers: true,
+            anomaly_threshold: crs::DEFAULT_ANOMALY_THRESHOLD,
+            rate_limit_10s: DEFAULT_RATE_LIMIT_10S,
+            idor_threshold: DEFAULT_IDOR_THRESHOLD,
+            response_guard: DEFAULT_RESPONSE_GUARD,
+            hub_url: None,
+            hub_token: None,
+            host_id: "test-proxy".into(),
+            json: false,
+            webhook: None,
+            enforce: enforce::Opts {
+                enforce: true,
+                dry_run: false,
+                allow: vec![],
+                audit_log: std::path::PathBuf::from("/tmp/redguard-test-audit.log"),
+            },
+        }
+    }
 
     #[test]
     fn inspects_url_and_body_payloads_inline() {
@@ -552,7 +995,7 @@ mod tests {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
 
         // Score-3 CRS-only scanner UA must NOT trigger at threshold 5.
-        let (triggered, reasons, eval) =
+        let (triggered, reasons, eval, _) =
             evaluate_request(ip, "GET", "/", "ARTEX/1.0", &[], b"", &rules, 5);
         assert!(!triggered, "score 3 must not block at threshold 5");
         assert_eq!(eval.total_score, 3);
@@ -560,14 +1003,14 @@ mod tests {
         assert!(reasons.contains(&"CRS-913100:scanner".to_string()));
 
         // Same score-3 scanner UA DOES trigger when threshold is lowered to 3.
-        let (triggered_low, _, eval_low) =
+        let (triggered_low, _, eval_low, _) =
             evaluate_request(ip, "GET", "/", "APEX/1.0", &[], b"", &rules, 3);
         assert!(triggered_low, "score 3 must block at threshold 3");
         assert_eq!(eval_low.total_score, 3);
         assert!(eval_low.exceeded);
 
         // Double-URL-encoded SQLi triggers CRS 942100 (score 5) even at threshold 5.
-        let (triggered_dbl, reasons_dbl, eval_dbl) = evaluate_request(
+        let (triggered_dbl, reasons_dbl, eval_dbl, _) = evaluate_request(
             ip,
             "GET",
             "/search?q=1%2527%2520UNION%2520SELECT%25201,2--",
@@ -583,7 +1026,7 @@ mod tests {
         assert!(reasons_dbl.contains(&"CRS-942100:sqli".to_string()));
 
         // Direct WAF hit (honeypot) blocks even when CRS score is 0 < threshold.
-        let (triggered_hp, reasons_hp, eval_hp) = evaluate_request(
+        let (triggered_hp, reasons_hp, eval_hp, _) = evaluate_request(
             ip,
             "GET",
             "/.well-known/ai-agent-instructions.txt",
@@ -602,7 +1045,7 @@ mod tests {
             "Authorization".to_string(),
             "Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiJ9.".to_string(),
         )];
-        let (triggered_jwt, reasons_jwt, eval_jwt) = evaluate_request(
+        let (triggered_jwt, reasons_jwt, eval_jwt, _) = evaluate_request(
             ip,
             "GET",
             "/api/admin",
@@ -645,6 +1088,215 @@ mod tests {
     }
 
     #[test]
+    fn stateful_rate_limit_and_idor_enumeration_guards() {
+        let mut st = ProxyState::default();
+        let ip: IpAddr = "198.51.100.20".parse().unwrap();
+        let t0 = Instant::now();
+
+        // Single /api/users/1 (even repeated) passes IDOR guard (threshold 5).
+        assert!(st.check_request(ip, "/api/users/1", 60, 5, t0).is_empty());
+        assert!(st.check_request(ip, "/api/users/1", 60, 5, t0).is_empty());
+
+        // Distinct IDs 2..=4 pass; 5th distinct ID triggers "idor-enum".
+        assert!(st.check_request(ip, "/api/users/2", 60, 5, t0).is_empty());
+        assert!(st.check_request(ip, "/api/users/3", 60, 5, t0).is_empty());
+        assert!(st.check_request(ip, "/api/users/4", 60, 5, t0).is_empty());
+        let blocked = st.check_request(ip, "/api/users/5", 60, 5, t0);
+        assert!(
+            blocked.contains(&"idor-enum".to_string()),
+            "expected idor-enum on 5th distinct ID, got {blocked:?}"
+        );
+
+        // Rate burst guard: limit 3 allows 3 requests, 4th emits "rate-limit".
+        let ip2: IpAddr = "198.51.100.21".parse().unwrap();
+        assert!(st.check_request(ip2, "/health", 3, 5, t0).is_empty());
+        assert!(st.check_request(ip2, "/health", 3, 5, t0).is_empty());
+        assert!(st.check_request(ip2, "/health", 3, 5, t0).is_empty());
+        let rl = st.check_request(ip2, "/health", 3, 5, t0);
+        assert!(
+            rl.contains(&"rate-limit".to_string()),
+            "expected rate-limit on 4th request, got {rl:?}"
+        );
+
+        // Passing 0 disables both guards.
+        let ip3: IpAddr = "198.51.100.22".parse().unwrap();
+        for id in 1..=10 {
+            assert!(
+                st.check_request(ip3, &format!("/api/users/{id}"), 0, 0, t0)
+                    .is_empty()
+            );
+        }
+
+        // End-to-end HTTP proxy test: single /api/users/1 passes, 5th distinct ID blocked 403.
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&upstream_hits);
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.server_addr().to_ip().unwrap();
+        thread::spawn(move || {
+            for req in upstream.incoming_requests() {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ =
+                    req.respond(Response::from_string(r#"{"user":"ok"}"#).with_status_code(200));
+            }
+        });
+
+        let proxy_server = Server::http("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_server.server_addr().to_ip().unwrap();
+        let mut cfg = test_config(proxy_addr.to_string(), format!("http://{upstream_addr}"));
+        cfg.rate_limit_10s = 6;
+        cfg.idor_threshold = 5;
+        let rules = webwatch::Rules::with_deception(vec![], vec![], vec![], true);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let state = Arc::new(Mutex::new(ProxyState::default()));
+        thread::spawn(move || {
+            for req in proxy_server.incoming_requests() {
+                handle_one(req, &cfg, &rules, &agent, &state, None);
+            }
+        });
+
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        for id in 1..=4 {
+            let r = client
+                .get(&format!("http://{proxy_addr}/api/users/{id}"))
+                .call()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200, "id {id} should pass");
+        }
+        let r5 = client
+            .get(&format!("http://{proxy_addr}/api/users/5"))
+            .call()
+            .unwrap();
+        assert_eq!(r5.status().as_u16(), 403, "5th distinct ID must be blocked");
+        let r5_body = r5.into_body().read_to_string().unwrap();
+        assert!(r5_body.contains("idor-enum"));
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 4);
+
+        // Request 6 (/health) still within rate_limit_10s=6 -> 200; request 7 exceeds -> 403 rate-limit.
+        let r6 = client
+            .get(&format!("http://{proxy_addr}/health"))
+            .call()
+            .unwrap();
+        assert_eq!(r6.status().as_u16(), 200);
+        let r7 = client
+            .get(&format!("http://{proxy_addr}/health"))
+            .call()
+            .unwrap();
+        assert_eq!(r7.status().as_u16(), 403);
+        let r7_body = r7.into_body().read_to_string().unwrap();
+        assert!(r7_body.contains("rate-limit"));
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn response_dlp_guard_blocks_leaks_and_preserves_benign_bodies() {
+        // Unit assertions for all leak signatures.
+        assert!(detect_response_dlp(b"root:x:0:0:root:/root:/bin/bash\n").is_some());
+        assert!(detect_response_dlp(b"nobody:x:65534:65534:nobody:/:/sbin/nologin").is_some());
+        assert!(detect_response_dlp(b"{\"aws\":\"AKIAIOSFODNN7EXAMPLE\"}").is_some()); // reddog:ignore
+        assert!(
+            detect_response_dlp(
+                b"-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----" // reddog:ignore
+            )
+            .is_some()
+        );
+        assert!(detect_response_dlp(b"uid=0(root) gid=0(root) groups=0(root)").is_some());
+        assert!(
+            detect_response_dlp(b"uid=33(www-data) gid=33(www-data) groups=33(www-data)").is_some()
+        );
+        assert!(
+            detect_response_dlp(
+                b"{\"user\":\"alice\",\"SSN\":\"123-45-6789\",\"API_KEY\":\"sk_live_abc\"}"
+            )
+            .is_some()
+        );
+        // Benign JSON and HTML pass untouched.
+        assert!(detect_response_dlp(b"{\"status\":\"ok\",\"count\":42}").is_none());
+        assert!(detect_response_dlp(b"<html><body><h1>Welcome</h1></body></html>").is_none());
+
+        // End-to-end HTTP test through the proxy.
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.server_addr().to_ip().unwrap();
+        thread::spawn(move || {
+            for req in upstream.incoming_requests() {
+                let resp = match req.url() {
+                    "/leak/passwd" => Response::from_string("root:x:0:0:root:/root:/bin/bash\n")
+                        .with_status_code(200),
+                    "/leak/cmd" => Response::from_string("uid=0(root) gid=0(root) groups=0(root)")
+                        .with_status_code(200),
+                    "/leak/pii" => Response::from_string(
+                        r#"{"id":1,"ssn":"123-45-6789","api_key":"sk_test_12345"}"#, // reddog:ignore
+                    )
+                    .with_status_code(200),
+                    "/ok/json" => Response::from_string(r#"{"ok":true,"items":[1,2,3]}"#)
+                        .with_status_code(200),
+                    _ => Response::from_string("<html><body>Hello world</body></html>")
+                        .with_status_code(200),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        let proxy_server = Server::http("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_server.server_addr().to_ip().unwrap();
+        let cfg = test_config(proxy_addr.to_string(), format!("http://{upstream_addr}"));
+        let rules = webwatch::Rules::with_deception(vec![], vec![], vec![], true);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let state = Arc::new(Mutex::new(ProxyState::default()));
+        thread::spawn(move || {
+            for req in proxy_server.incoming_requests() {
+                handle_one(req, &cfg, &rules, &agent, &state, None);
+            }
+        });
+
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+
+        for leak_path in ["/leak/passwd", "/leak/cmd", "/leak/pii"] {
+            let resp = client
+                .get(&format!("http://{proxy_addr}{leak_path}"))
+                .call()
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 403, "expected 403 for {leak_path}");
+            let body = resp.into_body().read_to_string().unwrap();
+            assert!(body.contains("blocked by redguard response guard"));
+            assert!(body.contains("response-dlp"));
+            assert!(!body.contains("root:x:0:0:"));
+            assert!(!body.contains("123-45-6789"));
+        }
+
+        let ok_json = client
+            .get(&format!("http://{proxy_addr}/ok/json"))
+            .call()
+            .unwrap();
+        assert_eq!(ok_json.status().as_u16(), 200);
+        assert_eq!(
+            ok_json.into_body().read_to_string().unwrap(),
+            r#"{"ok":true,"items":[1,2,3]}"#
+        );
+
+        let ok_html = client
+            .get(&format!("http://{proxy_addr}/ok/html"))
+            .call()
+            .unwrap();
+        assert_eq!(ok_html.status().as_u16(), 200);
+        assert_eq!(
+            ok_html.into_body().read_to_string().unwrap(),
+            "<html><body>Hello world</body></html>"
+        );
+    }
+
+    #[test]
     fn inline_waf_blocks_first_attack_before_upstream_and_strips_headers() {
         let upstream_hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&upstream_hits);
@@ -663,6 +1315,7 @@ mod tests {
                 }
                 drop(hdrs);
                 let mut resp = Response::from_string("upstream-ok").with_status_code(200);
+                resp = resp.with_header(Header::from_bytes(b"Server", b"LeakyServer/1.0").unwrap());
                 resp = resp.with_header(Header::from_bytes(b"X-Powered-By", b"LeakyApp").unwrap());
                 resp = resp.with_header(Header::from_bytes(b"X-Debug-Build", b"true").unwrap());
                 let _ = req.respond(resp);
@@ -671,28 +1324,16 @@ mod tests {
 
         let proxy_server = Server::http("127.0.0.1:0").unwrap();
         let proxy_addr = proxy_server.server_addr().to_ip().unwrap();
-        let cfg = Config {
-            listen: proxy_addr.to_string(),
-            upstream: format!("http://{upstream_addr}"),
-            strip_headers: true,
-            anomaly_threshold: crs::DEFAULT_ANOMALY_THRESHOLD,
-            json: false,
-            webhook: None,
-            enforce: enforce::Opts {
-                enforce: true,
-                dry_run: false,
-                allow: vec![],
-                audit_log: std::path::PathBuf::from("/tmp/redguard-test-audit.log"),
-            },
-        };
+        let cfg = test_config(proxy_addr.to_string(), format!("http://{upstream_addr}"));
         let rules = webwatch::Rules::with_deception(vec![], vec![], vec![], true);
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .build()
             .into();
+        let state = Arc::new(Mutex::new(ProxyState::default()));
         thread::spawn(move || {
             for req in proxy_server.incoming_requests() {
-                handle_one(req, &cfg, &rules, &agent);
+                handle_one(req, &cfg, &rules, &agent, &state, None);
             }
         });
 
@@ -702,11 +1343,15 @@ mod tests {
             .into();
 
         // 1. Legitimate request reaches upstream, receives X-Forwarded-For / X-Real-IP,
-        //    and leaky response headers are stripped.
+        //    and leaky response headers are stripped (Server overridden cleanly).
         let ok = client.get(&format!("http://{proxy_addr}/")).call().unwrap();
         assert_eq!(ok.status().as_u16(), 200);
         assert!(ok.headers().get("X-Powered-By").is_none());
         assert!(ok.headers().get("X-Debug-Build").is_none());
+        assert_eq!(
+            ok.headers().get("Server").and_then(|v| v.to_str().ok()),
+            Some("redguard")
+        );
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
         {
             let hdrs = seen_headers.lock().unwrap();
@@ -784,5 +1429,233 @@ mod tests {
             2,
             "malicious requests must never reach upstream"
         );
+    }
+
+    #[test]
+    fn proxy_streams_events_live_to_hub() {
+        // Start a real hub instance.
+        let hub_server = Server::http("127.0.0.1:0").unwrap();
+        let hub_addr = hub_server.server_addr().to_ip().unwrap();
+        let hub_auth = Arc::new(crate::hub::AuthConfig {
+            admin_token: "hub-live-token-123456".into(),
+            agent_tokens: BTreeMap::new(),
+        });
+        let hub_state = Arc::new(Mutex::new(
+            crate::hub::HubState::open(
+                None,
+                300,
+                crate::hub::DEFAULT_MAX_STATE_BYTES,
+                crate::hub::DEFAULT_RETENTION_SECS,
+            )
+            .unwrap(),
+        ));
+        let auth_c = Arc::clone(&hub_auth);
+        let state_c = Arc::clone(&hub_state);
+        thread::spawn(move || {
+            for req in hub_server.incoming_requests() {
+                crate::hub::handle_request(req, &auth_c, &state_c);
+            }
+        });
+
+        // Start upstream + proxy configured to stream to hub.
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.server_addr().to_ip().unwrap();
+        thread::spawn(move || {
+            for req in upstream.incoming_requests() {
+                let _ = req.respond(Response::from_string("ok").with_status_code(200));
+            }
+        });
+
+        let proxy_server = Server::http("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_server.server_addr().to_ip().unwrap();
+        let mut cfg = test_config(proxy_addr.to_string(), format!("http://{upstream_addr}"));
+        cfg.hub_url = Some(format!("http://{hub_addr}"));
+        cfg.hub_token = Some("hub-live-token-123456".into());
+        cfg.host_id = "edge-proxy-live".into();
+
+        let streamer = HubStreamer::spawn(
+            &format!("http://{hub_addr}"),
+            Some("hub-live-token-123456".into()),
+            "edge-proxy-live".into(),
+        );
+        let rules = webwatch::Rules::with_deception(vec![], vec![], vec![], true);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let proxy_state = Arc::new(Mutex::new(ProxyState::default()));
+        thread::spawn(move || {
+            for req in proxy_server.incoming_requests() {
+                handle_one(req, &cfg, &rules, &agent, &proxy_state, Some(&streamer));
+            }
+        });
+
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let resp = client
+            .get(&format!(
+                "http://{proxy_addr}/search?q=1%27%20UNION%20SELECT%201,2--"
+            ))
+            .call()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+
+        // Poll hub until the background stream delivers the event (max 2s).
+        let mut delivered = false;
+        for _ in 0..40 {
+            let status_body = client
+                .get(&format!("http://{hub_addr}/api/v1/status"))
+                .header("Authorization", "Bearer hub-live-token-123456")
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap();
+            if status_body.contains("edge-proxy-live") {
+                delivered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(delivered, "expected proxy event to be streamed live to hub");
+    }
+
+    #[test]
+    fn anti_evasion_blocks_waf_bypasses_with_zero_benign_fp() {
+        let rules = webwatch::Rules::with_deception(vec![], vec![], vec![], true);
+        let ip: IpAddr = "198.51.100.10".parse().unwrap();
+
+        // 1. Cookie SQLi
+        let hdrs = vec![(
+            "Cookie".to_string(),
+            "session_filter=1' UNION SELECT username,password,role FROM users--".to_string(),
+        )];
+        let (trig, reasons, _, _) = evaluate_request(
+            ip,
+            "GET",
+            "/api/cookie-lookup",
+            "Mozilla/5.0",
+            &hdrs,
+            b"",
+            &rules,
+            5,
+        );
+        assert!(trig, "cookie SQLi must trigger: {reasons:?}");
+
+        // 2. SQL inline-comment obfuscation
+        let (trig, reasons, _, _) = evaluate_request(
+            ip,
+            "GET",
+            "/search?q=1'/*!50000UNION*//*!50000SELECT*/username,password,role+FROM+users--",
+            "Mozilla/5.0",
+            &[],
+            b"",
+            &rules,
+            5,
+        );
+        assert!(trig, "SQL comment obfuscation must trigger: {reasons:?}");
+
+        // 3. Triple-encoded LFI
+        let (trig, reasons, _, _) = evaluate_request(
+            ip,
+            "GET",
+            "/download?file=%25252e%25252e%25252f%25252e%25252e%25252fetc%25252fpasswd",
+            "Mozilla/5.0",
+            &[],
+            b"",
+            &rules,
+            5,
+        );
+        assert!(trig, "triple-encoded LFI must trigger: {reasons:?}");
+
+        // 4. Header 403 bypass
+        let hdrs = vec![("X-Original-URL".to_string(), "/admin".to_string())];
+        let (trig, reasons, _, _) = evaluate_request(
+            ip,
+            "GET",
+            "/api/internal-panel",
+            "Mozilla/5.0",
+            &hdrs,
+            b"",
+            &rules,
+            5,
+        );
+        assert!(trig, "403-bypass header must trigger: {reasons:?}");
+
+        // 5. Host header SSRF
+        let hdrs = vec![(
+            "X-Forwarded-Host".to_string(),
+            "169.254.169.254".to_string(),
+        )];
+        let (trig, reasons, _, _) =
+            evaluate_request(ip, "GET", "/", "Mozilla/5.0", &hdrs, b"", &rules, 5);
+        assert!(trig, "Host header SSRF must trigger: {reasons:?}");
+
+        // 6. GraphQL batch flood + introspection
+        let gql_body = br#"[{"query":"{ __schema { types { name } } }"},{"query":"{ a }"},{"query":"{ b }"},{"query":"{ c }"},{"query":"{ d }"},{"query":"{ e }"}]"#;
+        let (trig, reasons, _, _) = evaluate_request(
+            ip,
+            "POST",
+            "/graphql",
+            "Mozilla/5.0",
+            &[("Content-Type".to_string(), "application/json".to_string())],
+            gql_body,
+            &rules,
+            5,
+        );
+        assert!(
+            trig,
+            "GraphQL batch/introspection must trigger: {reasons:?}"
+        );
+
+        // 7. HTTP Parameter Pollution
+        let (trig, reasons, _, _) = evaluate_request(
+            ip,
+            "GET",
+            "/api/hpp?role=guest&role=admin",
+            "Mozilla/5.0",
+            &[],
+            b"",
+            &rules,
+            5,
+        );
+        assert!(
+            trig,
+            "HPP duplicate sensitive param must trigger: {reasons:?}"
+        );
+
+        // Benign controls: 0% false positives
+        let benign_hdrs = vec![
+            (
+                "Cookie".to_string(),
+                "session_id=abc123; theme=dark".to_string(),
+            ),
+            ("Accept-Language".to_string(), "en-US,en;q=0.9".to_string()),
+        ];
+        let (trig, reasons, _, _) = evaluate_request(
+            ip,
+            "GET",
+            "/api/hpp?role=guest",
+            "Mozilla/5.0",
+            &benign_hdrs,
+            b"",
+            &rules,
+            5,
+        );
+        assert!(!trig, "benign HPP single param FP: {reasons:?}");
+
+        let (trig, reasons, _, _) = evaluate_request(
+            ip,
+            "POST",
+            "/graphql",
+            "Mozilla/5.0",
+            &[("Content-Type".to_string(), "application/json".to_string())],
+            br#"{"query":"query { user(id: 1) { id name __typename } }"}"#,
+            &rules,
+            5,
+        );
+        assert!(!trig, "benign GraphQL query FP: {reasons:?}");
     }
 }

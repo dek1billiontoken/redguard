@@ -84,7 +84,20 @@ pub fn checks(h: &mut Host) -> Vec<Check> {
     let default_deny = firewall(h, &mut out);
     updates(h, &mut out);
     ports(h, default_deny, &mut out);
+    origin_isolation(h, &mut out);
     out
+}
+
+fn origin_isolation(h: &Host, out: &mut Vec<Check>) {
+    let findings = crate::origin_guard::audit_host_proc(&h.path("/proc"), &[]);
+    for f in findings {
+        let level = match f.severity {
+            "HIGH" => Level::High,
+            "WARN" => Level::Warn,
+            _ => Level::Ok,
+        };
+        out.push(check("origin", level, f.issue, Some(&f.remediation)));
+    }
 }
 
 // ---------------------------------------------------------------- SSH

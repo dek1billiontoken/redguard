@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{correlate, crs, enforce};
+use crate::{correlate, crs, enforce, proxy};
 
 pub const DEFAULT_LOCAL_CONFIG: &str = "redguard.toml";
 pub const DEFAULT_SYSTEM_CONFIG: &str = "/etc/redguard/redguard.toml";
@@ -43,6 +43,12 @@ pub struct RedguardConfig {
     pub proxy_upstream: String,
     pub proxy_strip_headers: bool,
     pub proxy_anomaly_threshold: u32,
+    pub proxy_rate_limit_10s: usize,
+    pub proxy_idor_threshold: usize,
+    pub proxy_response_guard: bool,
+    pub proxy_hub_url: String,
+    pub proxy_hub_token: String,
+    pub proxy_host_id: String,
 
     pub proc_watch_parents: Vec<String>,
     pub proc_watch_allow_cmd: Vec<String>,
@@ -85,6 +91,12 @@ impl Default for RedguardConfig {
             proxy_upstream: String::new(),
             proxy_strip_headers: true,
             proxy_anomaly_threshold: crs::DEFAULT_ANOMALY_THRESHOLD,
+            proxy_rate_limit_10s: proxy::DEFAULT_RATE_LIMIT_10S,
+            proxy_idor_threshold: proxy::DEFAULT_IDOR_THRESHOLD,
+            proxy_response_guard: proxy::DEFAULT_RESPONSE_GUARD,
+            proxy_hub_url: String::new(),
+            proxy_hub_token: String::new(),
+            proxy_host_id: String::new(),
             proc_watch_parents: Vec::new(),
             proc_watch_allow_cmd: Vec::new(),
             proc_watch_signal: "stop".to_string(),
@@ -174,6 +186,12 @@ impl RedguardConfig {
             "anomaly_threshold = {}\n",
             self.proxy_anomaly_threshold
         ));
+        out.push_str(&format!("rate_limit_10s = {}\n", self.proxy_rate_limit_10s));
+        out.push_str(&format!("idor_threshold = {}\n", self.proxy_idor_threshold));
+        out.push_str(&format!("response_guard = {}\n", self.proxy_response_guard));
+        out.push_str(&format!("hub_url = {}\n", fmt_str(&self.proxy_hub_url)));
+        out.push_str(&format!("hub_token = {}\n", fmt_str(&self.proxy_hub_token)));
+        out.push_str(&format!("host_id = {}\n", fmt_str(&self.proxy_host_id)));
 
         out.push_str("\n[proc_watch]\n");
         out.push_str(&format!(
@@ -266,6 +284,20 @@ impl RedguardConfig {
                         .parse::<u32>()
                         .with_context(|| format!("line {}: invalid integer {val}", idx + 1))?;
                 }
+                ("proxy", "rate_limit_10s") => {
+                    cfg.proxy_rate_limit_10s = val
+                        .parse::<usize>()
+                        .with_context(|| format!("line {}: invalid integer {val}", idx + 1))?;
+                }
+                ("proxy", "idor_threshold") => {
+                    cfg.proxy_idor_threshold = val
+                        .parse::<usize>()
+                        .with_context(|| format!("line {}: invalid integer {val}", idx + 1))?;
+                }
+                ("proxy", "response_guard") => cfg.proxy_response_guard = parse_bool(val, idx + 1)?,
+                ("proxy", "hub_url") => cfg.proxy_hub_url = parse_str(val, idx + 1)?,
+                ("proxy", "hub_token") => cfg.proxy_hub_token = parse_str(val, idx + 1)?,
+                ("proxy", "host_id") => cfg.proxy_host_id = parse_str(val, idx + 1)?,
 
                 ("proc_watch", "parents") => {
                     cfg.proc_watch_parents = parse_str_array(val, idx + 1)?
@@ -332,12 +364,12 @@ pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-pub fn load_optional(explicit: Option<&Path>) -> Result<Option<(PathBuf, RedguardConfig)>> {
+pub fn load_optional(explicit: Option<&Path>) -> Result<Option<(PathBuf, Box<RedguardConfig>)>> {
     if let Some(p) = explicit {
-        return Ok(Some((p.to_path_buf(), RedguardConfig::load(p)?)));
+        return Ok(Some((p.to_path_buf(), Box::new(RedguardConfig::load(p)?))));
     }
     if let Some(p) = resolve_config_path(None) {
-        return Ok(Some((p.clone(), RedguardConfig::load(&p)?)));
+        return Ok(Some((p.clone(), Box::new(RedguardConfig::load(&p)?))));
     }
     Ok(None)
 }
@@ -532,6 +564,12 @@ mod tests {
             proxy_upstream: "http://127.0.0.1:3000".into(),
             proxy_strip_headers: false,
             proxy_anomaly_threshold: 7,
+            proxy_rate_limit_10s: 120,
+            proxy_idor_threshold: 8,
+            proxy_response_guard: false,
+            proxy_hub_url: "http://127.0.0.1:8787".into(),
+            proxy_hub_token: "edge-token-secret-123".into(),
+            proxy_host_id: "edge-01".into(),
             proc_watch_parents: vec!["ast".into(), "node".into()],
             proc_watch_allow_cmd: vec!["/usr/bin/healthcheck".into()],
             proc_watch_signal: "kill".into(),
@@ -594,6 +632,12 @@ web_root = "public"
         assert_eq!(cfg.proxy_upstream, "");
         assert!(cfg.proxy_strip_headers);
         assert_eq!(cfg.proxy_anomaly_threshold, 5);
+        assert_eq!(cfg.proxy_rate_limit_10s, 60);
+        assert_eq!(cfg.proxy_idor_threshold, 5);
+        assert!(cfg.proxy_response_guard);
+        assert_eq!(cfg.proxy_hub_url, "");
+        assert_eq!(cfg.proxy_hub_token, "");
+        assert_eq!(cfg.proxy_host_id, "");
 
         assert!(cfg.proc_watch_parents.is_empty());
         assert!(cfg.proc_watch_allow_cmd.is_empty());
@@ -627,6 +671,12 @@ listen = "127.0.0.1:9080"
 upstream = "http://127.0.0.1:3000"
 strip_headers = true
 anomaly_threshold = 4
+rate_limit_10s = 30
+idor_threshold = 3
+response_guard = false
+hub_url = "http://127.0.0.1:8787"
+hub_token = "tok-1234567890"
+host_id = "edge-gw-1"
 
 [proc_watch]
 parents = ["ast", "uvicorn"]
@@ -654,6 +704,12 @@ retention_secs = 604800
         assert_eq!(cfg.proxy_upstream, "http://127.0.0.1:3000");
         assert!(cfg.proxy_strip_headers);
         assert_eq!(cfg.proxy_anomaly_threshold, 4);
+        assert_eq!(cfg.proxy_rate_limit_10s, 30);
+        assert_eq!(cfg.proxy_idor_threshold, 3);
+        assert!(!cfg.proxy_response_guard);
+        assert_eq!(cfg.proxy_hub_url, "http://127.0.0.1:8787");
+        assert_eq!(cfg.proxy_hub_token, "tok-1234567890");
+        assert_eq!(cfg.proxy_host_id, "edge-gw-1");
         assert_eq!(cfg.proc_watch_parents, vec!["ast", "uvicorn"]);
         assert_eq!(cfg.proc_watch_allow_cmd, vec!["python -m health"]);
         assert_eq!(parse_signal(&cfg.proc_watch_signal), enforce::Signal::Kill);
