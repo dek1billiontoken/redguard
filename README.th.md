@@ -30,7 +30,7 @@
 
 - **แจ้งเตือนเป็นค่าเริ่มต้น (Report-only by default):** ไม่แก้ ไม่ลบไฟล์ และไม่แบนใครอัตโนมัติจนกว่าจะเปิด `--enforce`
 - **ตอบสนองแบบเรียลไทม์ (`--follow`):** เฝ้า Access Log, `systemd-journald`, `/proc` และ File Integrity ต่อเนื่องและตอบสนองภายในไม่ถึงวินาที
-- **พร้อมรับมือ AI Attack Agent:** มีโหมด `--strict-ai`, กับดักล่อ `--honey-prompts` และ `proc-watch` สำหรับแช่แข็งโปรเซส RCE ทันที
+- **พร้อมรับมือ AI Attack Agent:** มีโหมด `--strict-ai`, กับดักล่อ `--honey-prompts`, โหมดเกมล่อถ่วงเวลา AI (`proxy --decoy-game`) และ `proc-watch` สำหรับแช่แข็งโปรเซส RCE ทันที
 - **ออกแบบให้แฮกเกอร์ปิดตายาก:** เขียนด้วย Safe Rust 100% (`#![forbid(unsafe_code)]`), มี `self-check` ตรวจไบนารีตัวเอง, จำกัดเพดาน RAM/CPU และสำรอง Audit Log ลง `journald` เมื่อ Webhook ถูกตัด
 
 ---
@@ -53,6 +53,12 @@ redguard check-ci .github/workflows --strict
 
 ### 2. เฝ้าระวังและหยุดการโจมตีตอนรันจริง
 ```bash
+# รัน Inline WAF Proxy ขวางหน้าเว็บแอป พร้อมกับดักเกมล่อ AI Agent
+redguard proxy \
+  --listen 127.0.0.1:8080 \
+  --upstream http://127.0.0.1:3000 \
+  --honey-prompts --decoy-game --enforce
+
 # เฝ้า web access log สด ๆ พร้อมกับดักล่อ AI agent และโหมด strict-ai
 sudo redguard web-watch \
   --log /var/log/nginx/access.log \
@@ -87,14 +93,19 @@ redguard self-check --expect-sha256 <SHA256_HEX>
 | `redguard check-pkg <eco> <name>` | พัฒนา | เช็กมัลแวร์ (OSV), ชื่อเลียนแบบ, CVE และอายุเวอร์ชัน (`--min-age`) | exit `1` เมื่อพบมัลแวร์ ชื่อเลียนแบบ หรือเวอร์ชันใหม่เกินไป |
 | `redguard check-lock [paths]` | พัฒนา / CI | ตรวจทุกเวอร์ชันใน lock files และแพ็กเกจที่มี install script | exit `1` เมื่อผิดนโยบาย |
 | `redguard check-ci [paths]` | พัฒนา / CI | ตรวจ GitHub Actions ที่เสี่ยง (`pull_request_target`, script injection, ไม่ pin SHA) | exit `1` เมื่อพบระดับ HIGH (`--strict` รวม warning) |
-| `redguard proxy` | รันจริง | Inline HTTP Reverse-Proxy WAF: ตรวจ URL, Header และ Body (SQLi, XSS, LFI, Command Injection, XXE, Webshell upload, `--honey-prompts`) **ก่อนส่งเข้าแอป** พร้อมตัด header ที่รั่วไหล (`--strip-headers`) | `--enforce`: บล็อกตั้งแต่**คำขอแรก**ด้วย `403 Forbidden` |
+| `redguard init` | ตั้งค่า | ตรวจหา log และ web root อัตโนมัติแล้วสร้างไฟล์ `redguard.toml` (`[general]`, `[web_watch]`, `[ssh_watch]`, `[fim]`, `[web]`, `[proxy]`, `[proc_watch]`, `[correlate]`, `[kernel_watch]`, `[hub]`) | exit `0` เมื่อสำเร็จ |
+| `redguard proxy` | รันจริง | Inline HTTP Reverse-Proxy WAF: ตรวจ URL, Header, Cookie และ Body ด้วย OWASP CRS (`--anomaly-threshold`), Anti-Evasion (ถอดรหัส 3 รอบ, GraphQL, HPP, Adaptive Fuzz Tarpit), จำกัด burst (`--rate-limit-10s`) / IDOR (`--idor-threshold`), Response DLP (`--response-guard`), โหมดเกมล่อ AI (`--decoy-game` / `/_internal/vault-challenge`), ส่งเหตุการณ์เข้า Hub (`--hub-url`) และตัด header ที่รั่วไหล (`--strip-headers`) | `--enforce`: บล็อกการโจมตีด้วย `403 Forbidden` (หรือส่งเกมลวง `200 OK` เมื่อแตะ honeypot พร้อมเปิด `--decoy-game`) |
 | `redguard web-watch` | รันจริง | จับ Web Shell (`.php`, `.jsp`, `.asp`, `.sh`, `.py`, `.rb`), `--honeypot-path`, `--honey-prompts`, SQLi, XSS, LFI, Command Injection/SSTI, API recon, AI agent และ burst (รองรับ Nginx/Apache และ AST log) | `--enforce`: แบน IP ผ่าน fail2ban |
 | `redguard ssh-watch` | รันจริง | จับการเดารหัส SSH จาก auth log หรือ `systemd-journald` (`--journal`) | `--enforce`: แบน IP ผ่าน fail2ban |
 | `redguard proc-watch` | รันจริง | เฝ้า `/proc` จับ web/app server ที่แตก shell หรือ downloader | `--enforce`: แช่แข็ง (`SIGSTOP`) หรือ `SIGKILL` |
+| `redguard kernel-watch` | รันจริง | เซนเซอร์ระดับ Linux kernel (`tracefs` / `auditd` `EXECVE`) ที่ตรวจ parent ของเว็บและยืนยัน `starttime` ใน `/proc` | `--enforce`: แช่แข็ง (`SIGSTOP`) หรือ `SIGKILL` |
 | `redguard fim init\|check\|watch` | รันจริง | ตรวจ SHA-256, ขนาด และ mode ของไฟล์สำคัญแบบครั้งเดียวหรือเฝ้าต่อเนื่อง | `--enforce`: หยุดโปรเซสที่รันไฟล์ถูกเพิ่ม/แก้ไข |
+| `redguard correlate [files]` | รันจริง | เชื่อมโยง JSONL alert จาก `proxy`, `web-watch`, `ssh-watch`, `proc-watch`, `kernel-watch`, `fim`, `self-check` และ `--reddog-report` เพื่อชี้จุดโจมตีระดับ `CRITICAL` | exit `1` เมื่อพบเหตุการณ์เชื่อมโยง |
+| `redguard hub` | รันจริง | Central Management HTTP API (`/api/v1/ingest`, `/api/v1/reddog`, `/api/v1/status`, `/api/v1/incidents`) พร้อมแยก token รายโฮสต์และเก็บ state JSONL | รันต่อเนื่อง |
 | `redguard webshell-scan <root>` | รันจริง | สแกนหา web shell บนดิสก์, obfuscated eval, reverse shell และ PHP ในไฟล์รูป | exit `1` เมื่อพบ |
 | `redguard self-check` | รันจริง | Self-FIM: ตรวจ SHA-256 และสิทธิ์ของไบนารี `redguard` และไฟล์ config | exit `2` หากค่าแฮชไม่ตรงหรือสิทธิ์ไม่ปลอดภัย |
-| `redguard doctor` | รันจริง | ตรวจความแข็งแกร่งของโฮสต์แบบ read-only (SSH, fail2ban, firewall, DB ports) | exit `1` เมื่อพบความเสี่ยงระดับ HIGH |
+| `redguard doctor` | รันจริง | ตรวจความแข็งแกร่งของโฮสต์แบบ read-only (SSH, fail2ban, firewall, DB ports, Direct-to-Origin WAF bypass) | exit `1` เมื่อพบความเสี่ยงระดับ HIGH |
+| `redguard ai-guard` | รันจริง | AI Watchdog 2 ชั้น (`shadow` / `approve` / `auto`) พร้อมกรอง prompt injection และจำกัดสิทธิ์/TTL แบบ fail-closed | แนะนำ / ปรับกฎชั่วคราวแบบจำกัดขอบเขต |
 | `redguard web` | รันจริง | Dashboard บน `127.0.0.1:8765` (ล็อกอินด้วย token, รองรับไทย/อังกฤษ) | กดแบน/ปลดแบนผ่าน fail2ban ได้ทันที |
 | `redguard ban\|unban\|bans` | รันจริง | แบน ปลดแบน และดูรายการ IP ที่ถูกแบนพร้อมเหตุผล | ทำงานผ่าน fail2ban |
 
@@ -106,7 +117,7 @@ redguard self-check --expect-sha256 <SHA256_HEX>
 2. **Binary & Config Integrity (Self-FIM):** ตัวติดตั้งตรวจ `SHA256SUMS` ก่อนวางไฟล์, มีคำสั่ง `redguard self-check` และโหมด `web-watch --follow` จะเช็ก SHA-256 ของ `/proc/self/exe` ซ้ำทุก 60 วินาที
 3. **Tamper-Resistant Telemetry:** ดึง SSH log ตรงจาก `systemd-journald` และระบบ `--webhook` มี Bounded Retry พร้อมพ่น `AUDIT` JSON ลง `stderr` เพื่อให้ `journald` เก็บหลักฐานต่อได้แม้เน็ตขาออกถูกตัด
 4. **Code & Supply-Chain Hardening:** บังคับ `#![forbid(unsafe_code)]` ทั้งโปรเจกต์ ใช้ไลบรารีน้อยที่สุด และมี `deny.toml` (`cargo-deny`) กัน supply-chain แปลกปลอม
-5. **Anti-Bypass, Resource Cap & Deception:** แปลง URL/Path ให้เป็นมาตรฐานก่อนตรวจ, จำกัดขนาด chunk (`1 MiB`), buffer (`256 KiB`) และความยาวบรรทัด (`16 KiB`) ร่วมกับ `MemoryMax=256M` / `CPUQuota=50%` ใน systemd พร้อม `--honey-prompts` วางกับดักล่อ AI Attack Agent
+5. **Anti-Bypass, Resource Cap & Deception:** แปลง URL/Path ให้เป็นมาตรฐานก่อนตรวจ, จำกัดขนาด chunk (`1 MiB`), buffer (`256 KiB`) และความยาวบรรทัด (`16 KiB`) ร่วมกับ `MemoryMax=256M` / `CPUQuota=50%` ใน systemd พร้อม `--honey-prompts` วางกับดักล่อ AI Attack Agent และ `proxy --decoy-game --enforce` (หรือ `[proxy].decoy_game = true` ใน `redguard.toml`) ที่เปลี่ยน path ล่อให้เป็นเกมเขาวงกต 3 ด่าน (`/_internal/vault-challenge`) แบบจำกัดหน่วยความจำเพื่อถ่วงเวลาและผลาญ token ของ AI ผู้โจมตีพร้อมยิง alert ทันที
 
 ---
 

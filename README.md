@@ -31,7 +31,7 @@
 
 - **Report-only by default:** Every runtime command inspects and alerts without touching your system until you explicitly opt in with `--enforce`.
 - **Sub-second live reaction (`--follow`):** Tails access logs, auth logs (`systemd-journald`), `/proc`, and file hashes continuously.
-- **Built for autonomous AI attack agents:** Includes `--strict-ai` burst thresholds, `--honey-prompts` decoy paths, and `/proc` child-process RCE blocking (`proc-watch`).
+- **Built for autonomous AI attack agents:** Includes `--strict-ai` burst thresholds, `--honey-prompts` decoy paths, interactive AI game tarpit (`proxy --decoy-game`), and `/proc` child-process RCE blocking (`proc-watch`).
 - **Hardened against tampering:** Pure safe Rust (`#![forbid(unsafe_code)]`), binary `self-check`, bounded log readers, systemd sandboxing, and webhook retry with `journald` audit fallback.
 
 ---
@@ -54,6 +54,12 @@ redguard check-ci .github/workflows --strict
 
 ### 2. Runtime Detection & Live Enforcement
 ```bash
+# Run inline WAF proxy in front of your web app with AI-decoy game tarpit
+redguard proxy \
+  --listen 127.0.0.1:8080 \
+  --upstream http://127.0.0.1:3000 \
+  --honey-prompts --decoy-game --enforce
+
 # Watch web access logs live with AI-agent deception traps and strict burst limits
 sudo redguard web-watch \
   --log /var/log/nginx/access.log \
@@ -89,7 +95,7 @@ redguard self-check --expect-sha256 <SHA256_HEX>
 | `redguard check-lock [paths]` | Develop / CI | Audits lock files (`package-lock.json`, `Cargo.lock`, `uv.lock`, etc.) for malware, CVEs, young releases, and install scripts | Exit `1` on policy violations |
 | `redguard check-ci [paths]` | Develop / CI | Detects risky GitHub Actions (`pull_request_target`, script injection, unpinned actions, missing `permissions:`) | Exit `1` on HIGH (`--strict` fails on warnings) |
 | `redguard init` | Setup | Auto-detects local logs and web root and writes a central `redguard.toml` config (`[general]`, `[web_watch]`, `[ssh_watch]`, `[fim]`, `[web]`, `[proxy]`, `[proc_watch]`, `[correlate]`, `[kernel_watch]`, `[hub]`) | Exit `0` on success |
-| `redguard proxy` | Runtime | Stateful inline HTTP reverse-proxy WAF with OWASP CRS anomaly scoring (`--anomaly-threshold`), anti-evasion engine (3-round decoding, SQL comment stripping, Cookie/Header/403-bypass, Host SSRF, GraphQL batch/depth/alias/introspection, HPP, adaptive fuzz tarpit, cross-IP fingerprinting), per-IP rate burst (`--rate-limit-10s`) & IDOR enumeration (`--idor-threshold`) guards, upstream Response DLP leak guard (`--response-guard`), live Hub streaming (`--hub-url`, `--hub-token`, `--host-id`), `X-Forwarded-For`/`X-Real-IP` injection, and leaky header stripping (`--strip-headers`) | `--enforce`: blocks attacks and leaked responses with `403 Forbidden` |
+| `redguard proxy` | Runtime | Stateful inline HTTP reverse-proxy WAF with OWASP CRS anomaly scoring (`--anomaly-threshold`), anti-evasion engine (3-round decoding, SQL comment stripping, Cookie/Header/403-bypass, Host SSRF, GraphQL batch/depth/alias/introspection, HPP, adaptive fuzz tarpit, cross-IP fingerprinting), per-IP rate burst (`--rate-limit-10s`) & IDOR enumeration (`--idor-threshold`) guards, upstream Response DLP leak guard (`--response-guard`), interactive AI decoy game tarpit (`--decoy-game`), live Hub streaming (`--hub-url`, `--hub-token`, `--host-id`), `X-Forwarded-For`/`X-Real-IP` injection, and leaky header stripping (`--strip-headers`) | `--enforce`: blocks attacks and leaked responses with `403 Forbidden` (or serves interactive `/_internal/vault-challenge` lures when `--decoy-game` is enabled) |
 | `redguard web-watch` | Runtime | Detects web shells (`.php`, `.jsp`, `.asp`, `.sh`, `.py`, `.rb`), `--honeypot-path`, `--honey-prompts`, SQLi, XSS, LFI/traversal, SSRF, command injection/SSTI, API recon, scanners/AI agents (`artex`, `apex`, etc.), brute force, and bursts (Nginx/Apache & AST log formats with RFC3339 timestamps & `status=`) | `--enforce`: bans IPs via fail2ban |
 | `redguard ssh-watch` | Runtime | Detects SSH brute force from auth logs or `systemd-journald` (`--journal`) | `--enforce`: bans IPs via fail2ban |
 | `redguard proc-watch` | Runtime | Watches `/proc` for web/app runtimes spawning shells, downloaders, or interpreters | `--enforce`: `SIGSTOP` (freeze) or `SIGKILL` |
@@ -128,6 +134,7 @@ Security agents are high-value targets. `redguard` implements 5 layers of self-d
    - URL/path normalization before pattern matching defeats encoding bypasses.
    - `follow::Tail` caps read chunks (`1 MiB`), partial buffers (`256 KiB`), and line lengths (`16 KiB`), paired with systemd `MemoryMax=256M`, `CPUQuota=50%`, and `TasksMax=64`.
    - `--honey-prompts` arms built-in decoy routes (`/.well-known/ai-agent-instructions.txt`, `/admin-backup.env`, `/api/v1/internal/debug-token`, `/.git/config`) that trigger an immediate threshold-1 `critical` alert.
+   - `redguard proxy --decoy-game --enforce` (or `[proxy].decoy_game = true` in `redguard.toml`) turns honeypot hits into `200 OK` canary lures pointing to a bounded-memory, 3-stage interactive ASCII vault challenge (`/_internal/vault-challenge`, with an endless shifting Level 3 `deep-labyrinth`) to waste autonomous AI attackers' time and tokens while emitting `critical`/`high` telemetry.
 
 ---
 
