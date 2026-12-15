@@ -9,6 +9,7 @@ mod ci;
 mod config;
 mod correlate;
 mod crs;
+mod decoy;
 mod doctor;
 mod enforce;
 mod evasion;
@@ -18,6 +19,7 @@ mod hook;
 mod hub;
 mod kernel;
 mod lockfile;
+mod mcp_client;
 mod notify;
 mod origin_guard;
 mod pkg;
@@ -27,6 +29,9 @@ mod self_check;
 mod sshwatch;
 mod supply;
 mod web;
+mod web_admin;
+mod web_agents;
+mod web_autopilot;
 mod webshell;
 mod webwatch;
 
@@ -294,6 +299,9 @@ struct ProxyArgs {
     /// Enable built-in AI-agent decoy/honey-prompt paths.
     #[arg(long)]
     honey_prompts: bool,
+    /// Turn honeypot hits into an interactive AI game tarpit (`/_internal/vault-challenge`) when enforcing.
+    #[arg(long)]
+    decoy_game: bool,
     /// Upload directories to guard against web shells (repeatable).
     #[arg(long = "upload-dir", value_name = "PATH")]
     upload_dirs: Vec<String>,
@@ -1040,6 +1048,7 @@ fn run_proxy(
         args.honeypot_paths
     };
     let honey_prompts = args.honey_prompts || cfg_val.is_some_and(|c| c.honey_prompts);
+    let decoy_game = args.decoy_game || cfg_val.is_some_and(|c| c.proxy_decoy_game);
     let upload_dirs = if args.upload_dirs.is_empty() {
         cfg_val.map(|c| c.upload_dirs.clone()).unwrap_or_default()
     } else {
@@ -1065,6 +1074,7 @@ fn run_proxy(
             hub_url,
             hub_token,
             host_id,
+            decoy_game,
             json: args.json,
             webhook,
             enforce: args.enforce,
@@ -1497,6 +1507,18 @@ mod tests {
         assert!(Cli::try_parse_from(["redguard", "kernel-watch"]).is_ok());
         assert!(Cli::try_parse_from(["redguard", "hub"]).is_ok());
         assert!(Cli::try_parse_from(["redguard", "ai-guard", "--dry-run"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "redguard",
+                "proxy",
+                "--upstream",
+                "http://127.0.0.1:3000",
+                "--honey-prompts",
+                "--decoy-game",
+                "--enforce",
+            ])
+            .is_ok()
+        );
         assert!(
             Cli::try_parse_from(["redguard", "hub", "--reddog-report", "reddog-report.json",])
                 .is_ok()

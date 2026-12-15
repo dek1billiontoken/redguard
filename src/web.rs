@@ -22,20 +22,35 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::enforce::{self, Runner};
-use crate::{config, doctor, fim, sshwatch, webshell, webwatch};
+use crate::web_admin::{
+    AdminHub, DeleteWebhookRequest, TargetWebhookRequest, TestChatbotRequest, UpdateChatbotRequest,
+    UpdateSystemSettingsRequest, UpsertWebhookRequest,
+};
+use crate::web_agents::{
+    AgentHub, CallMcpToolRequest, CancelTaskRequest, ConnectMcpRequest, CreateThreadRequest,
+    DecideApprovalRequest, DeleteMcpRequest, GovernancePolicy, LaunchTaskRequest, RunToolRequest,
+    SendChatRequest, UpdateAgentRequest, UpdateLlmRequest, UpsertMcpRequest, UpsertSkillRequest,
+    WebBridge,
+};
+use crate::web_autopilot::Ops;
+use crate::{config, doctor, fim, self_check, sshwatch, webshell, webwatch};
 
 const INDEX: &str = include_str!("web/index.html");
 const LOGIN: &str = include_str!("web/login.html");
 const APP_JS: &str = include_str!("web/app.js");
 const APP_CSS: &str = include_str!("web/app.css");
+const LOGO_PNG: &[u8] = include_bytes!("../assets/redguard.png");
 
 const COOKIE: &str = "redguard_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
@@ -44,14 +59,14 @@ const OVERVIEW_TTL: Duration = Duration::from_secs(10);
 /// `doctor` runs commands: reuse its result for 5 minutes unless asked.
 const DOCTOR_TTL: Duration = Duration::from_secs(300);
 /// Only the end of a big log is read for the dashboard.
-const LOG_TAIL: u64 = 32 * 1024 * 1024;
-const BODY_MAX: usize = 16 * 1024;
+pub(crate) const LOG_TAIL: u64 = 32 * 1024 * 1024;
+const BODY_MAX: usize = 32 * 1024;
 /// Failed logins allowed per minute before logins are refused for a while.
 const LOGIN_FAILS: usize = 10;
 
 /// Same defaults as `web-watch` and `ssh-watch`.
 const WEB_T: webwatch::Thresholds = webwatch::Thresholds::DEFAULT;
-const SSH_THRESHOLD: usize = 5;
+pub(crate) const SSH_THRESHOLD: usize = 5;
 
 #[derive(Args, Debug, Clone)]
 pub struct Config {
@@ -242,12 +257,16 @@ pub struct State<'a> {
     doctor: Option<(Instant, Value)>,
     fim: Option<(Instant, Value)>,
     webshell: Option<(Instant, Value)>,
+    self_check: Option<(Instant, Value)>,
     /// Failed logins in the last minute, per client (see `client`), so one
     /// client's guessing never locks the others out.
     failed_logins: HashMap<IpAddr, Vec<Instant>>,
     runner: &'a mut dyn Runner,
     /// `/` on a real host; a temp dir in tests (for `doctor`).
     root: PathBuf,
+    bridge: Arc<WebBridge>,
+    agents: Arc<AgentHub>,
+    admin: Arc<AdminHub>,
 }
 
 fn random_hex() -> Result<String> {
@@ -268,7 +287,7 @@ fn unix_now() -> u64 {
 }
 
 /// The last `max` bytes of a file, from the first whole line.
-fn read_tail(path: &Path, max: u64) -> Result<String> {
+pub(crate) fn read_tail(path: &Path, max: u64) -> Result<String> {
     let mut f = File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let len = f.metadata()?.len();
     let mut buf = Vec::new();
@@ -284,7 +303,7 @@ fn read_tail(path: &Path, max: u64) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     ["/proc/sys/kernel/hostname", "/etc/hostname"]
         .iter()
         .find_map(|p| fs::read_to_string(p).ok())
@@ -296,7 +315,7 @@ fn hostname() -> String {
 
 /// Printable, one line, at most 200 characters: what a person typed as a
 /// ban reason, before it goes into the audit log.
-fn clean_reason(s: &str) -> String {
+pub(crate) fn clean_reason(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
@@ -308,6 +327,14 @@ fn clean_reason(s: &str) -> String {
 
 impl<'a> State<'a> {
     pub fn new(cfg: Config, token: String, runner: &'a mut dyn Runner, root: PathBuf) -> State<'a> {
+        let bridge = Arc::new(WebBridge::new(
+            cfg.clone(),
+            root.clone(),
+            Box::new(enforce::System),
+        ));
+        let admin = Arc::new(AdminHub::new(Arc::clone(&bridge), Arc::clone(&bridge.logs)));
+        let ops = Arc::new(Ops::new(Arc::clone(&bridge), Arc::clone(&admin)));
+        let agents = Arc::new(AgentHub::new(Arc::clone(&bridge), ops));
         State {
             cfg,
             token,
@@ -316,10 +343,29 @@ impl<'a> State<'a> {
             doctor: None,
             fim: None,
             webshell: None,
+            self_check: None,
             failed_logins: HashMap::new(),
             runner,
             root,
+            bridge,
+            agents,
+            admin,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_agent_runner(mut self, agent_runner: Box<dyn Runner + Send>) -> Self {
+        let bridge = Arc::new(WebBridge::new(
+            self.cfg.clone(),
+            self.root.clone(),
+            agent_runner,
+        ));
+        let admin = Arc::new(AdminHub::new(Arc::clone(&bridge), Arc::clone(&bridge.logs)));
+        let ops = Arc::new(Ops::new(Arc::clone(&bridge), Arc::clone(&admin)));
+        self.agents = Arc::new(AgentHub::new(Arc::clone(&bridge), ops));
+        self.admin = admin;
+        self.bridge = bridge;
+        self
     }
 
     /// Loopback names and `--host` names, on any port (an SSH tunnel may
@@ -384,6 +430,9 @@ impl<'a> State<'a> {
             ("GET", "/static/app.js") => {
                 return Resp::new(200, "text/javascript; charset=utf-8", APP_JS);
             }
+            ("GET", "/static/redguard.png") => {
+                return Resp::new(200, "image/png", LOGO_PNG.to_vec());
+            }
             ("GET", "/login") => {
                 if self.session(req).is_some() {
                     return Resp::redirect("/");
@@ -411,6 +460,13 @@ impl<'a> State<'a> {
                 _ => Resp::error(404, "not found"),
             };
         };
+        self.bridge.update_requester_ips(Self::requester(req));
+        if self.bridge.overview_dirty.swap(false, Ordering::AcqRel) {
+            self.overview = None;
+            if let Ok(latest) = self.bridge.cfg.read() {
+                self.cfg = latest.clone();
+            }
+        }
         match (req.method.as_str(), path.as_str()) {
             ("GET", "/") => Resp::new(200, "text/html; charset=utf-8", INDEX),
             ("GET", "/api/session") => Resp::json(
@@ -427,14 +483,42 @@ impl<'a> State<'a> {
                 Resp::json(200, &v)
             }
             ("GET", "/api/config") => Resp::json(200, &self.config_json()),
+            ("GET", "/api/agent/state") => {
+                let snap = self.agents.snapshot();
+                Resp::json(200, &serde_json::to_value(snap).unwrap_or_default())
+            }
+            ("GET", "/api/admin/state") => {
+                let level = req.query("level").unwrap_or_default();
+                let category = req.query("category").unwrap_or_default();
+                let query = req.query("q").unwrap_or_default();
+                let snap = self.admin.snapshot(&level, &category, &query);
+                Resp::json(200, &serde_json::to_value(snap).unwrap_or_default())
+            }
+            ("GET", "/api/admin/workspace") => {
+                let dir = req.query("dir").unwrap_or_default();
+                agent_result(self.admin.list_workspace(&dir))
+            }
+            ("GET", "/api/admin/workspace/file") => {
+                let path = req.query("path").unwrap_or_default();
+                agent_result(self.admin.read_workspace_file(&path))
+            }
             ("POST", p) => {
                 let sent = req.header("x-csrf-token").unwrap_or("");
                 if !ct_eq(sent.as_bytes(), csrf.as_bytes()) || !Self::origin_ok(req) {
+                    self.bridge.logs.push(
+                        "warn",
+                        "api",
+                        &format!("CSRF/Origin rejected on POST {p}"),
+                        "",
+                    );
                     return Resp::error(403, "missing or wrong CSRF token");
                 }
                 match p {
                     "/logout" => {
                         self.sessions.remove(&sid);
+                        self.bridge
+                            .logs
+                            .push("info", "api", "Console session logged out", "");
                         Resp::json(200, &json!({"ok": true})).with(
                             "Set-Cookie",
                             format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
@@ -443,6 +527,161 @@ impl<'a> State<'a> {
                     "/api/ban" => self.act(req, true),
                     "/api/unban" => self.act(req, false),
                     "/api/config" => self.update_config(req),
+                    "/api/agent/llm" => agent_json_post::<UpdateLlmRequest, _>(&req.body, |r| {
+                        self.agents.update_llm(r)
+                    }),
+                    "/api/agent/llm/test" => agent_result(self.agents.test_llm()),
+                    "/api/agent/agents" => {
+                        agent_json_post::<UpdateAgentRequest, _>(&req.body, |r| {
+                            self.agents.update_agent(r)
+                        })
+                    }
+                    "/api/agent/skills" => {
+                        agent_json_post::<UpsertSkillRequest, _>(&req.body, |r| {
+                            self.agents.upsert_skill(r)
+                        })
+                    }
+                    "/api/agent/mcp" => agent_json_post::<UpsertMcpRequest, _>(&req.body, |r| {
+                        self.agents.upsert_mcp(r)
+                    }),
+                    "/api/agent/mcp/connect" => {
+                        agent_json_post::<ConnectMcpRequest, _>(&req.body, |r| {
+                            self.agents.connect_mcp(&r.id)
+                        })
+                    }
+                    "/api/agent/mcp/delete" => {
+                        agent_json_post::<DeleteMcpRequest, _>(&req.body, |r| {
+                            self.agents.delete_mcp(&r.id)
+                        })
+                    }
+                    "/api/agent/mcp/call" => {
+                        agent_json_post::<CallMcpToolRequest, _>(&req.body, |r| {
+                            self.agents.call_mcp_tool(r)
+                        })
+                    }
+                    "/api/agent/governance" => {
+                        agent_json_post::<GovernancePolicy, _>(&req.body, |r| {
+                            Ok(self.agents.update_governance(r))
+                        })
+                    }
+                    "/api/agent/approvals" => {
+                        agent_json_post::<DecideApprovalRequest, _>(&req.body, |r| {
+                            self.agents.decide_approval(r)
+                        })
+                    }
+                    "/api/agent/threads" => {
+                        let body = if req.body.is_empty() {
+                            b"{}".as_slice()
+                        } else {
+                            &req.body
+                        };
+                        agent_json_post::<CreateThreadRequest, _>(body, |r| {
+                            Ok(self.agents.create_thread(r))
+                        })
+                    }
+                    "/api/agent/chat/send" => {
+                        agent_json_post::<SendChatRequest, _>(&req.body, |r| {
+                            self.agents.send_chat(r)
+                        })
+                    }
+                    "/api/agent/tasks" => agent_json_post::<LaunchTaskRequest, _>(&req.body, |r| {
+                        self.agents.launch_task(r)
+                    }),
+                    "/api/agent/tasks/cancel" => {
+                        agent_json_post::<CancelTaskRequest, _>(&req.body, |r| {
+                            self.agents.cancel_task(r)
+                        })
+                    }
+                    "/api/agent/tools/run" => {
+                        agent_json_post::<RunToolRequest, _>(&req.body, |r| {
+                            self.agents.run_tool_direct(r)
+                        })
+                    }
+                    "/api/autopilot/schedules/cancel" => {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct CancelSched {
+                            #[serde(default)]
+                            id: Option<String>,
+                        }
+                        let body = if req.body.is_empty() {
+                            b"{}".as_slice()
+                        } else {
+                            &req.body
+                        };
+                        agent_json_post::<CancelSched, _>(body, |r| {
+                            let cancelled = self.agents.cancel_schedule(r.id.as_deref())?;
+                            Ok(json!({ "cancelled": cancelled, "count": cancelled.len() }))
+                        })
+                    }
+                    "/api/admin/webhooks" => {
+                        agent_json_post::<UpsertWebhookRequest, _>(&req.body, |r| {
+                            self.admin.upsert_webhook(r)
+                        })
+                    }
+                    "/api/admin/webhooks/delete" => {
+                        agent_json_post::<DeleteWebhookRequest, _>(&req.body, |r| {
+                            self.admin.delete_webhook(r)
+                        })
+                    }
+                    "/api/admin/webhooks/test" => {
+                        let body = if req.body.is_empty() {
+                            b"{}".as_slice()
+                        } else {
+                            &req.body
+                        };
+                        agent_json_post::<TargetWebhookRequest, _>(body, |r| {
+                            self.admin.send_test_webhooks(r)
+                        })
+                    }
+                    "/api/admin/webhooks/summary" => {
+                        let body = if req.body.is_empty() {
+                            b"{}".as_slice()
+                        } else {
+                            &req.body
+                        };
+                        agent_json_post::<TargetWebhookRequest, _>(body, |r| {
+                            self.admin.send_summary_webhooks(r)
+                        })
+                    }
+                    "/api/admin/chatbot" => {
+                        agent_json_post::<UpdateChatbotRequest, _>(&req.body, |r| {
+                            self.admin.update_chatbot(r)
+                        })
+                    }
+                    "/api/admin/chatbot/test" => {
+                        let body = if req.body.is_empty() {
+                            b"{}".as_slice()
+                        } else {
+                            &req.body
+                        };
+                        agent_json_post::<TestChatbotRequest, _>(body, |r| {
+                            self.admin.test_chatbot(r)
+                        })
+                    }
+                    "/api/admin/chatbot/summary" => {
+                        let body = if req.body.is_empty() {
+                            b"{}".as_slice()
+                        } else {
+                            &req.body
+                        };
+                        agent_json_post::<TestChatbotRequest, _>(body, |r| {
+                            self.admin.send_summary_chatbot(r)
+                        })
+                    }
+                    "/api/admin/settings" => {
+                        agent_json_post::<UpdateSystemSettingsRequest, _>(&req.body, |r| {
+                            let res = self.admin.update_settings(r);
+                            if res.is_ok() {
+                                self.overview = None;
+                            }
+                            res
+                        })
+                    }
+                    "/api/admin/assets/sync" => Resp::json(
+                        200,
+                        &serde_json::to_value(self.admin.sync_assets()).unwrap_or_default(),
+                    ),
                     _ => Resp::error(404, "not found"),
                 }
             }
@@ -480,6 +719,12 @@ impl<'a> State<'a> {
         }
         let client = Self::client(req);
         if self.failed_logins.get(&client).map_or(0, Vec::len) >= LOGIN_FAILS {
+            self.bridge.logs.push(
+                "warn",
+                "api",
+                &format!("Login rate-limited for {client}"),
+                "",
+            );
             return Resp::new(
                 429,
                 "text/plain; charset=utf-8",
@@ -488,6 +733,12 @@ impl<'a> State<'a> {
         }
         if !ct_eq(token.trim().as_bytes(), self.token.as_bytes()) {
             self.failed_logins.entry(client).or_default().push(now);
+            self.bridge.logs.push(
+                "warn",
+                "api",
+                &format!("Failed dashboard login from {client}"),
+                "",
+            );
             eprintln!(
                 "redguard web: failed login from {}",
                 req.peer.map_or("?".into(), |p| p.to_string())
@@ -512,6 +763,12 @@ impl<'a> State<'a> {
         eprintln!(
             "redguard web: login from {}",
             req.peer.map_or("?".into(), |p| p.to_string())
+        );
+        self.bridge.logs.push(
+            "info",
+            "api",
+            &format!("Dashboard login succeeded from {client}"),
+            "",
         );
         Resp::redirect("/").with(
             "Set-Cookie",
@@ -620,7 +877,19 @@ impl<'a> State<'a> {
             return Resp::error(500, &format!("save config: {e:#}"));
         }
         self.cfg.config_path = Some(target);
+        if let Ok(mut bcfg) = self.bridge.cfg.write() {
+            *bcfg = self.cfg.clone();
+        }
         self.overview = None;
+        self.bridge.logs.push(
+            "info",
+            "api",
+            "Updated guard config via API",
+            &format!(
+                "strict_ai={} honey_prompts={} enforce={}",
+                self.cfg.strict_ai, self.cfg.honey_prompts, self.cfg.enforce_default
+            ),
+        );
         Resp::json(200, &self.config_json())
     }
 
@@ -674,10 +943,24 @@ impl<'a> State<'a> {
         };
         self.overview = None;
         match res {
-            Ok(0) => Resp::json(200, &json!({"ok": true, "ip": ip, "jail": jail})),
+            Ok(0) => {
+                self.bridge.logs.push(
+                    "info",
+                    "api",
+                    &format!("{} succeeded for {ip}", if ban { "Ban" } else { "Unban" }),
+                    &format!("jail={jail}"),
+                );
+                Resp::json(200, &json!({"ok": true, "ip": ip, "jail": jail}))
+            }
             Ok(_) => {
                 let why = last_error(&self.cfg.audit_log, &ip)
                     .unwrap_or_else(|| "fail2ban refused it".into());
+                self.bridge.logs.push(
+                    "error",
+                    "api",
+                    &format!("{} failed for {ip}", if ban { "Ban" } else { "Unban" }),
+                    &format!("jail={jail} error={why}"),
+                );
                 Resp::error(502, &why)
             }
             Err(e) => {
@@ -689,6 +972,12 @@ impl<'a> State<'a> {
                 } else {
                     msg
                 };
+                self.bridge.logs.push(
+                    "warn",
+                    "api",
+                    &format!("{} blocked for {ip}", if ban { "Ban" } else { "Unban" }),
+                    &msg,
+                );
                 Resp::error(400, &msg)
             }
         }
@@ -782,12 +1071,22 @@ impl<'a> State<'a> {
     }
 
     fn overview(&mut self, refresh: bool) -> Value {
+        let ttl = Duration::from_secs(
+            self.admin
+                .current_settings()
+                .overview_ttl_secs
+                .clamp(2, 300)
+                .max(OVERVIEW_TTL.as_secs().min(5)),
+        );
         if !refresh
             && let Some((t, v)) = &self.overview
-            && t.elapsed() < OVERVIEW_TTL
+            && t.elapsed() < ttl
         {
             return v.clone();
         }
+        self.bridge
+            .logs
+            .push("info", "scan", "Running guard overview refresh", "");
         let doctor = self.doctor(refresh);
         let mut jails = Vec::new();
         for j in self.cfg.jails.clone() {
@@ -852,20 +1151,83 @@ impl<'a> State<'a> {
         };
         let fim = self.fim_status(refresh);
         let webshell = self.webshell_status(refresh);
+        let self_check = self.self_check_status(refresh);
         let v = json!({
             "host": hostname(),
             "time": unix_now(),
             "read_only": self.cfg.read_only,
+            "strict_ai": self.cfg.strict_ai,
+            "honey_prompts": self.cfg.honey_prompts,
+            "enforce": self.cfg.enforce_default,
+            "allow": self.cfg.allow,
             "doctor": doctor,
             "jails": jails,
             "web": web,
             "ssh": ssh,
             "fim": fim,
             "webshell": webshell,
+            "self_check": self_check,
             "actions": recent_actions(&self.cfg.audit_log, 50),
         });
+        let web_total = v["web"]["total"].as_u64().unwrap_or(0);
+        let ssh_total = v["ssh"]["total"].as_u64().unwrap_or(0);
+        let doc_high = v["doctor"]["high"].as_u64().unwrap_or(0);
+        self.bridge.logs.push(
+            "info",
+            "scan",
+            "Guard scan complete",
+            &format!("web={web_total} ssh={ssh_total} doctor_high={doc_high}"),
+        );
         self.overview = Some((Instant::now(), v.clone()));
         v
+    }
+
+    fn self_check_status(&mut self, refresh: bool) -> Value {
+        if !refresh
+            && let Some((t, v)) = &self.self_check
+            && t.elapsed() < DOCTOR_TTL
+        {
+            return v.clone();
+        }
+        let v = match std::env::current_exe() {
+            Ok(exe) => {
+                let extra: Vec<PathBuf> = self
+                    .cfg
+                    .config_path
+                    .iter()
+                    .filter(|p| p.is_file())
+                    .cloned()
+                    .collect();
+                match self_check::build_report(&exe, &extra, None) {
+                    Ok(rep) => serde_json::to_value(rep).unwrap_or_default(),
+                    Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+                }
+            }
+            Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+        };
+        self.self_check = Some((Instant::now(), v.clone()));
+        v
+    }
+}
+
+fn agent_json_post<T: DeserializeOwned, R: serde::Serialize>(
+    body: &[u8],
+    f: impl FnOnce(T) -> Result<R>,
+) -> Resp {
+    let parsed: T = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return Resp::error(400, &format!("bad request: {e}")),
+    };
+    agent_result(f(parsed))
+}
+
+fn agent_result<R: serde::Serialize>(res: Result<R>) -> Resp {
+    match res {
+        Ok(val) => match serde_json::to_value(val) {
+            Ok(v) => Resp::json(200, &v),
+            Err(e) => Resp::error(500, &format!("encode error: {e}")),
+        },
+        Err(e) => Resp::error(400, &format!("{e:#}")),
     }
 }
 
@@ -897,7 +1259,7 @@ fn first_line(s: &str) -> String {
 }
 
 /// The newest `n` audit records, newest first.
-fn recent_actions(audit_log: &Path, n: usize) -> Vec<Value> {
+pub(crate) fn recent_actions(audit_log: &Path, n: usize) -> Vec<Value> {
     let Ok(text) = read_tail(audit_log, 1024 * 1024) else {
         return Vec::new();
     };
@@ -1038,11 +1400,10 @@ pub fn serve(cfg: Config) -> Result<u8> {
     if cfg.read_only {
         eprintln!("  read-only: ban and unban are off");
     }
-    let mut runner = enforce::System;
-    let mut state = State::new(cfg, token, &mut runner, PathBuf::from("/"));
     // Bodies are read and responses written on their own threads, so a
-    // client that stalls mid-request holds up only itself; `State` stays on
-    // this thread and handles one complete request at a time.
+    // client that stalls mid-request holds up only itself; `State` runs on
+    // a dedicated 8 MiB stack thread (safe on Windows 1 MB main-thread default)
+    // and handles one complete request at a time.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for mut rq in server.incoming_requests() {
@@ -1053,13 +1414,22 @@ pub fn serve(cfg: Config) -> Result<u8> {
             });
         }
     });
-    for (rq, req) in rx {
-        let resp = match req {
-            Ok(req) => state.handle(&req),
-            Err(r) => harden(r),
-        };
-        std::thread::spawn(move || respond(rq, resp));
-    }
+    let state_handle = std::thread::Builder::new()
+        .name("redguard-web-state".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let mut runner = enforce::System;
+            let mut state = State::new(cfg, token, &mut runner, PathBuf::from("/"));
+            for (rq, req) in rx {
+                let resp = match req {
+                    Ok(req) => state.handle(&req),
+                    Err(r) => harden(r),
+                };
+                std::thread::spawn(move || respond(rq, resp));
+            }
+        })
+        .map_err(|e| anyhow!("spawning web state thread: {e}"))?;
+    let _ = state_handle.join();
     Ok(0)
 }
 
@@ -1479,5 +1849,567 @@ mod tests {
         assert!(loaded.strict_ai);
         assert!(loaded.enforce);
         assert_eq!(loaded.honeypot_paths, vec!["/admin-backup", "/.env.bak"]);
+    }
+
+    #[test]
+    fn agent_endpoints_require_auth_csrf_and_enforce_csp_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = Fake {
+            ran: vec![],
+            banned: vec![],
+        };
+        let mut st = State::new(cfg(dir.path()), TOKEN.into(), &mut f, dir.path().into());
+        assert_eq!(
+            st.handle(&req("GET", "/api/agent/state", &[], "")).status,
+            401
+        );
+        assert_eq!(
+            st.handle(&req("GET", "/static/redguard.png", &[], ""))
+                .status,
+            200
+        );
+
+        let (cookie, csrf) = login(&mut st);
+        let r = st.handle(&req("GET", "/api/agent/state", &[("cookie", &cookie)], ""));
+        assert_eq!(r.status, 200);
+        let snap: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(snap["agents"].as_array().unwrap().len(), 4);
+        assert!(snap["tools"].as_array().unwrap().len() >= 10);
+
+        // Missing CSRF must fail with 403
+        let r_no_csrf = st.handle(&req(
+            "POST",
+            "/api/agent/skills",
+            &[("cookie", &cookie)],
+            r#"{"id":"x","name":"X","description":"d","prompt":"p"}"#,
+        ));
+        assert_eq!(r_no_csrf.status, 403);
+
+        // Valid CSRF + Origin works for skills, MCP, governance, and tool playground
+        let ok = [
+            ("cookie", cookie.as_str()),
+            ("x-csrf-token", csrf.as_str()),
+            ("origin", "http://localhost:8765"),
+            ("host", "localhost:8765"),
+        ];
+        let sk = st.handle(&req(
+            "POST",
+            "/api/agent/skills",
+            &ok,
+            r#"{"id":"custom-hunt","name":"Custom Hunt","description":"d","prompt":"check logs"}"#,
+        ));
+        assert_eq!(sk.status, 200);
+
+        let tl = st.handle(&req(
+            "POST",
+            "/api/agent/tools/run",
+            &ok,
+            r#"{"tool":"inspect_payload_crs","args":{"target":"/?id=1%27%20UNION%20SELECT%201","ua":"artex"}}"#,
+        ));
+        assert_eq!(tl.status, 200);
+        let tl_val: Value = serde_json::from_slice(&tl.body).unwrap();
+        assert_eq!(tl_val["crs"]["exceeded"], true);
+
+        // Security invariant checks on static web assets (no innerHTML / inline JS)
+        assert!(!APP_JS.contains("innerHTML") && !APP_JS.contains("outerHTML"));
+        assert!(!APP_JS.contains("eval("));
+        assert!(!INDEX.contains("<script>") && !LOGIN.contains("<script>"));
+    }
+
+    #[test]
+    fn agent_chat_approval_flow_executes_or_denies_ban() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = Fake {
+            ran: vec![],
+            banned: vec![],
+        };
+        let mut st = State::new(cfg(dir.path()), TOKEN.into(), &mut f, dir.path().into())
+            .with_agent_runner(Box::new(Fake {
+                ran: vec![],
+                banned: vec![],
+            }));
+        let (cookie, csrf) = login(&mut st);
+        let ok = [
+            ("cookie", cookie.as_str()),
+            ("x-csrf-token", csrf.as_str()),
+            ("origin", "http://127.0.0.1:8765"),
+        ];
+
+        // Switch LLM to built-in deterministic orchestrator
+        let llm_r = st.handle(&req(
+            "POST",
+            "/api/agent/llm",
+            &ok,
+            r#"{"provider":"builtin","endpoint":"","model":"builtin"}"#,
+        ));
+        assert_eq!(llm_r.status, 200);
+
+        // Switch to supervised mode to verify human-in-the-loop approval flow
+        let gov_r = st.handle(&req(
+            "POST",
+            "/api/agent/governance",
+            &ok,
+            r#"{"autonomous_mode":false,"require_approval_ban":true,"require_approval_config":true,"require_approval_notify":false,"mask_secrets_for_llm":true,"allowlist_enforced":true,"max_steps_per_task":8}"#,
+        ));
+        assert_eq!(gov_r.status, 200);
+
+        // Ask team to ban an external attacker IP -> should pause awaiting human approval
+        let send_r = st.handle(&req(
+            "POST",
+            "/api/agent/chat/send",
+            &ok,
+            r#"{"message":"please ban 203.0.113.77"}"#,
+        ));
+        assert_eq!(send_r.status, 200);
+
+        let mut approval_id = None;
+        for _ in 0..80 {
+            let s_r = st.handle(&req("GET", "/api/agent/state", &[("cookie", &cookie)], ""));
+            let snap: Value = serde_json::from_slice(&s_r.body).unwrap();
+            if let Some(a) = snap["approvals"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|x| x["status"] == "pending"))
+            {
+                approval_id = a["id"].as_str().map(String::from);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let aid = approval_id.expect("expected pending ban_ip approval");
+
+        // Approve and wait for completion
+        let dec = st.handle(&req(
+            "POST",
+            "/api/agent/approvals",
+            &ok,
+            &format!(r#"{{"id":"{aid}","decision":"approved"}}"#),
+        ));
+        assert_eq!(dec.status, 200);
+
+        let mut completed = false;
+        for _ in 0..80 {
+            let s_r = st.handle(&req("GET", "/api/agent/state", &[("cookie", &cookie)], ""));
+            let snap: Value = serde_json::from_slice(&s_r.body).unwrap();
+            if snap["tasks"][0]["status"] == "completed" {
+                completed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(completed, "agent task should complete after approval");
+        let audit = fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(audit.contains("203.0.113.77"), "audit log: {audit}");
+    }
+
+    #[test]
+    fn admin_endpoints_enforce_auth_csrf_masking_scope_and_workspace_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace_report = dir.path().join("evidence.json");
+        fs::write(
+            &workspace_report,
+            "{\"secret\":\"sk-proj-secret1234567890\",\"hook\":\"https://hooks.slack.com/services/T1/B2/SECRET\"}\n",
+        )
+        .unwrap();
+        let mut f = Fake {
+            ran: vec![],
+            banned: vec![],
+        };
+        let mut st = State::new(cfg(dir.path()), TOKEN.into(), &mut f, dir.path().into());
+        // Require auth
+        assert_eq!(
+            st.handle(&req("GET", "/api/admin/state", &[], "")).status,
+            401
+        );
+
+        let (cookie, csrf) = login(&mut st);
+        let ok = [
+            ("cookie", cookie.as_str()),
+            ("x-csrf-token", csrf.as_str()),
+            ("origin", "http://127.0.0.1:8765"),
+        ];
+
+        // CSRF required on POST
+        assert_eq!(
+            st.handle(&req(
+                "POST",
+                "/api/admin/assets/sync",
+                &[("cookie", cookie.as_str())],
+                "",
+            ))
+            .status,
+            403
+        );
+
+        // External http webhook rejected, https allowed and masked to host
+        assert_eq!(
+            st.handle(&req(
+                "POST",
+                "/api/admin/webhooks",
+                &ok,
+                r#"{"name":"ext","kind":"slack","url":"http://hooks.slack.com/services/A/B/C"}"#,
+            ))
+            .status,
+            400
+        );
+        let wh_r = st.handle(&req(
+            "POST",
+            "/api/admin/webhooks",
+            &ok,
+            r#"{"name":"soc","kind":"slack","url":"https://hooks.slack.com/services/T1/B2/SECRETXYZ","min_severity":"high","enabled":true}"#,
+        ));
+        assert_eq!(wh_r.status, 200);
+        let wh_body = String::from_utf8_lossy(&wh_r.body);
+        assert!(wh_body.contains("https://hooks.slack.com/***"));
+        assert!(!wh_body.contains("SECRETXYZ"));
+
+        // Chatbot masks bot tokens
+        let cb_r = st.handle(&req(
+            "POST",
+            "/api/admin/chatbot",
+            &ok,
+            r#"{"telegram_enabled":true,"telegram_bot_token":"123456:AAFakeSecretToken999","telegram_chat_id":"-100999","line_enabled":false,"slack_enabled":true,"slack_webhook_url":"https://hooks.slack.com/services/T1/B2/SLACKTOK"}"#,
+        ));
+        assert_eq!(cb_r.status, 200);
+        let cb_body = String::from_utf8_lossy(&cb_r.body);
+        assert!(!cb_body.contains("AAFakeSecretToken999"));
+        assert!(!cb_body.contains("SLACKTOK"));
+
+        // System settings rejects scope expansion fields
+        assert_eq!(
+            st.handle(&req(
+                "POST",
+                "/api/admin/settings",
+                &ok,
+                r#"{"default_check_mode":"strict_ai","online_lookup_enabled":false,"external_tools_enabled":false,"log_retention_limit":200,"overview_ttl_secs":15,"language":"th","theme":"slate","access_log":"/etc/shadow"}"#,
+            ))
+            .status,
+            400
+        );
+        assert_eq!(
+            st.handle(&req(
+                "POST",
+                "/api/admin/settings",
+                &ok,
+                r#"{"default_check_mode":"strict_ai","online_lookup_enabled":false,"external_tools_enabled":false,"log_retention_limit":200,"overview_ttl_secs":15,"language":"th","theme":"slate"}"#,
+            ))
+            .status,
+            200
+        );
+
+        // Workspace traversal and token file blocked; allowed file masks secrets
+        assert_eq!(
+            st.handle(&req(
+                "GET",
+                "/api/admin/workspace/file?path=../etc/passwd",
+                &[("cookie", cookie.as_str())],
+                "",
+            ))
+            .status,
+            400
+        );
+        assert_eq!(
+            st.handle(&req(
+                "GET",
+                "/api/admin/workspace/file?path=token",
+                &[("cookie", cookie.as_str())],
+                "",
+            ))
+            .status,
+            400
+        );
+        let wf = st.handle(&req(
+            "GET",
+            "/api/admin/workspace/file?path=evidence.json",
+            &[("cookie", cookie.as_str())],
+            "",
+        ));
+        assert_eq!(wf.status, 200);
+        let wf_body = String::from_utf8_lossy(&wf.body);
+        assert!(!wf_body.contains("sk-proj-secret1234567890"));
+        assert!(!wf_body.contains("T1/B2/SECRET"));
+
+        // Asset sync succeeds read-only & logs never leak secrets
+        let sync_r = st.handle(&req("POST", "/api/admin/assets/sync", &ok, ""));
+        assert_eq!(sync_r.status, 200);
+
+        let admin_state = st.handle(&req(
+            "GET",
+            "/api/admin/state",
+            &[("cookie", cookie.as_str())],
+            "",
+        ));
+        assert_eq!(admin_state.status, 200);
+        let state_txt = String::from_utf8_lossy(&admin_state.body);
+        assert!(!state_txt.contains("SECRETXYZ"));
+        assert!(!state_txt.contains("AAFakeSecretToken999"));
+        assert!(!state_txt.contains("SLACKTOK"));
+    }
+
+    #[test]
+    fn autonomous_chat_executes_thai_and_english_plans_schedules_and_guardrails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = Fake {
+            ran: vec![],
+            banned: vec![],
+        };
+        let mut st = State::new(cfg(dir.path()), TOKEN.into(), &mut f, dir.path().into())
+            .with_agent_runner(Box::new(Fake {
+                ran: vec![],
+                banned: vec![],
+            }));
+        let (cookie, csrf) = login(&mut st);
+        let ok = [
+            ("cookie", cookie.as_str()),
+            ("x-csrf-token", csrf.as_str()),
+            ("origin", "http://127.0.0.1:8765"),
+        ];
+
+        assert_eq!(
+            st.handle(&req(
+                "POST",
+                "/api/agent/llm",
+                &ok,
+                r#"{"provider":"builtin","endpoint":"","model":"builtin"}"#,
+            ))
+            .status,
+            200
+        );
+
+        let wait_idle = |st: &mut State<'_>| -> Value {
+            for _ in 0..80 {
+                let r = st.handle(&req(
+                    "GET",
+                    "/api/agent/state",
+                    &[("cookie", cookie.as_str())],
+                    "",
+                ));
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                let busy = v["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t["status"] == "running" || t["status"] == "awaiting_approval");
+                if !busy {
+                    return v;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            panic!("timed out waiting for autonomous task");
+        };
+
+        // 1. Thai: scan code + sync assets
+        let r1 = st.handle(&req(
+            "POST",
+            "/api/agent/chat/send",
+            &ok,
+            r#"{"message":"สแกนโค้ดแล้วซิงค์ asset"}"#,
+        ));
+        assert_eq!(r1.status, 200);
+        let v1 = wait_idle(&mut st);
+        assert_eq!(v1["tasks"][0]["status"], "completed");
+        assert!(v1["recent_scans"].as_array().is_some_and(|a| !a.is_empty()));
+
+        // 2. Thai: read error logs
+        let r2 = st.handle(&req(
+            "POST",
+            "/api/agent/chat/send",
+            &ok,
+            r#"{"message":"ดู log error"}"#,
+        ));
+        assert_eq!(r2.status, 200);
+        let v2 = wait_idle(&mut st);
+        assert_eq!(v2["tasks"][0]["status"], "completed");
+
+        // 3. Schedule via chat (quick scan every 6 hours) + cancel via API
+        let r3 = st.handle(&req(
+            "POST",
+            "/api/agent/chat/send",
+            &ok,
+            r#"{"message":"สแกนทุก 6 ชั่วโมง แจ้ง telegram เมื่อมี critical ใหม่"}"#,
+        ));
+        assert_eq!(r3.status, 200);
+        let v3 = wait_idle(&mut st);
+        assert_eq!(v3["tasks"][0]["status"], "completed");
+        assert_eq!(v3["schedules"].as_array().map_or(0, Vec::len), 1);
+
+        let cancel_r = st.handle(&req("POST", "/api/autopilot/schedules/cancel", &ok, "{}"));
+        assert_eq!(cancel_r.status, 200);
+
+        // 4. Secret in chat is redacted and refused
+        let r4 = st.handle(&req(
+            "POST",
+            "/api/agent/chat/send",
+            &ok,
+            r#"{"message":"ตั้ง token telegram 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw2"}"#,
+        ));
+        assert_eq!(r4.status, 200);
+        let v4 = wait_idle(&mut st);
+        let state_txt = serde_json::to_string(&v4).unwrap();
+        assert!(!state_txt.contains("AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw2"));
+
+        // 5. Out-of-scope target is blocked
+        let r5 = st.handle(&req(
+            "POST",
+            "/api/agent/chat/send",
+            &ok,
+            r#"{"message":"สแกนโฮสต์ 10.0.0.5 แบบออนไลน์"}"#,
+        ));
+        assert_eq!(r5.status, 200);
+        let v5 = wait_idle(&mut st);
+        let summary = v5["tasks"][0]["summary"].as_str().unwrap_or("");
+        assert!(
+            summary.contains("ไม่สำเร็จ")
+                || summary.contains("failed")
+                || summary.contains("outside")
+        );
+    }
+
+    #[test]
+    fn autonomous_mode_and_external_mcp_execute_end_to_end() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = Fake {
+            ran: vec![],
+            banned: vec![],
+        };
+        let mut st = State::new(cfg(dir.path()), TOKEN.into(), &mut f, dir.path().into())
+            .with_agent_runner(Box::new(Fake {
+                ran: vec![],
+                banned: vec![],
+            }));
+        let (cookie, csrf) = login(&mut st);
+        let ok = [
+            ("cookie", cookie.as_str()),
+            ("x-csrf-token", csrf.as_str()),
+            ("origin", "http://127.0.0.1:8765"),
+        ];
+
+        // 1. Default governance has autonomous_mode enabled -> ban executes without approval pause
+        assert_eq!(
+            st.handle(&req(
+                "POST",
+                "/api/agent/llm",
+                &ok,
+                r#"{"provider":"builtin","endpoint":"","model":"builtin"}"#,
+            ))
+            .status,
+            200
+        );
+        let ban_req = st.handle(&req(
+            "POST",
+            "/api/agent/chat/send",
+            &ok,
+            r#"{"message":"please ban 203.0.113.88"}"#,
+        ));
+        assert_eq!(ban_req.status, 200);
+
+        let mut completed = false;
+        for _ in 0..80 {
+            let s_r = st.handle(&req("GET", "/api/agent/state", &[("cookie", &cookie)], ""));
+            let snap: Value = serde_json::from_slice(&s_r.body).unwrap();
+            assert_eq!(snap["governance"]["autonomous_mode"], true);
+            assert!(
+                snap["approvals"].as_array().is_none_or(|a| a.is_empty()),
+                "autonomous mode should not block on approval"
+            );
+            if snap["tasks"][0]["status"] == "completed" {
+                completed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(completed, "autonomous ban task should complete immediately");
+        let audit = fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(audit.contains("203.0.113.88"), "audit log: {audit}");
+
+        // 2. Register, connect, and call a real external HTTP MCP server
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        let clen = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + clen {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf);
+                let (_, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                let req_v: Value = serde_json::from_str(body).unwrap();
+                let resp_body = match req_v["method"].as_str().unwrap_or("") {
+                    "initialize" => json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}).to_string(),
+                    "notifications/initialized" => String::new(),
+                    "tools/list" => json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ti_check","description":"Threat intel lookup","inputSchema":{"type":"object","properties":{"ip":{"type":"string"}}}}]}}).to_string(),
+                    "tools/call" => {
+                        let ip = req_v["params"]["arguments"]["ip"].as_str().unwrap_or("");
+                        json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":format!("malicious:{ip}")}]}}).to_string()
+                    }
+                    _ => "{}".into(),
+                };
+                let status = if resp_body.is_empty() {
+                    "202 Accepted"
+                } else {
+                    "200 OK"
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+
+        let add_r = st.handle(&req(
+            "POST",
+            "/api/agent/mcp",
+            &ok,
+            &format!(r#"{{"id":"ti","name":"Threat Intel","transport":"http-sse","target":"http://{addr}/mcp","enabled":true}}"#),
+        ));
+        assert_eq!(add_r.status, 200);
+
+        let conn_r = st.handle(&req(
+            "POST",
+            "/api/agent/mcp/connect",
+            &ok,
+            r#"{"id":"ti"}"#,
+        ));
+        assert_eq!(conn_r.status, 200);
+        let conn_v: Value = serde_json::from_slice(&conn_r.body).unwrap();
+        assert_eq!(conn_v["tools_count"], 1);
+        assert_eq!(conn_v["status"], "connected");
+
+        let call_r = st.handle(&req(
+            "POST",
+            "/api/agent/mcp/call",
+            &ok,
+            r#"{"server_id":"ti","tool":"ti_check","args":{"ip":"198.51.100.4"}}"#,
+        ));
+        assert_eq!(call_r.status, 200);
+        let call_v: Value = serde_json::from_slice(&call_r.body).unwrap();
+        assert_eq!(call_v["content"][0]["text"], "malicious:198.51.100.4");
+        srv.join().unwrap();
     }
 }

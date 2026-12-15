@@ -49,6 +49,7 @@ pub struct RedguardConfig {
     pub proxy_hub_url: String,
     pub proxy_hub_token: String,
     pub proxy_host_id: String,
+    pub proxy_decoy_game: bool,
 
     pub proc_watch_parents: Vec<String>,
     pub proc_watch_allow_cmd: Vec<String>,
@@ -97,6 +98,7 @@ impl Default for RedguardConfig {
             proxy_hub_url: String::new(),
             proxy_hub_token: String::new(),
             proxy_host_id: String::new(),
+            proxy_decoy_game: false,
             proc_watch_parents: Vec::new(),
             proc_watch_allow_cmd: Vec::new(),
             proc_watch_signal: "stop".to_string(),
@@ -192,6 +194,7 @@ impl RedguardConfig {
         out.push_str(&format!("hub_url = {}\n", fmt_str(&self.proxy_hub_url)));
         out.push_str(&format!("hub_token = {}\n", fmt_str(&self.proxy_hub_token)));
         out.push_str(&format!("host_id = {}\n", fmt_str(&self.proxy_host_id)));
+        out.push_str(&format!("decoy_game = {}\n", self.proxy_decoy_game));
 
         out.push_str("\n[proc_watch]\n");
         out.push_str(&format!(
@@ -298,6 +301,7 @@ impl RedguardConfig {
                 ("proxy", "hub_url") => cfg.proxy_hub_url = parse_str(val, idx + 1)?,
                 ("proxy", "hub_token") => cfg.proxy_hub_token = parse_str(val, idx + 1)?,
                 ("proxy", "host_id") => cfg.proxy_host_id = parse_str(val, idx + 1)?,
+                ("proxy", "decoy_game") => cfg.proxy_decoy_game = parse_bool(val, idx + 1)?,
 
                 ("proc_watch", "parents") => {
                     cfg.proc_watch_parents = parse_str_array(val, idx + 1)?
@@ -570,6 +574,7 @@ mod tests {
             proxy_hub_url: "http://127.0.0.1:8787".into(),
             proxy_hub_token: "edge-token-secret-123".into(),
             proxy_host_id: "edge-01".into(),
+            proxy_decoy_game: true,
             proc_watch_parents: vec!["ast".into(), "node".into()],
             proc_watch_allow_cmd: vec!["/usr/bin/healthcheck".into()],
             proc_watch_signal: "kill".into(),
@@ -638,6 +643,7 @@ web_root = "public"
         assert_eq!(cfg.proxy_hub_url, "");
         assert_eq!(cfg.proxy_hub_token, "");
         assert_eq!(cfg.proxy_host_id, "");
+        assert!(!cfg.proxy_decoy_game);
 
         assert!(cfg.proc_watch_parents.is_empty());
         assert!(cfg.proc_watch_allow_cmd.is_empty());
@@ -677,6 +683,7 @@ response_guard = false
 hub_url = "http://127.0.0.1:8787"
 hub_token = "tok-1234567890"
 host_id = "edge-gw-1"
+decoy_game = true
 
 [proc_watch]
 parents = ["ast", "uvicorn"]
@@ -710,6 +717,7 @@ retention_secs = 604800
         assert_eq!(cfg.proxy_hub_url, "http://127.0.0.1:8787");
         assert_eq!(cfg.proxy_hub_token, "tok-1234567890");
         assert_eq!(cfg.proxy_host_id, "edge-gw-1");
+        assert!(cfg.proxy_decoy_game);
         assert_eq!(cfg.proc_watch_parents, vec!["ast", "uvicorn"]);
         assert_eq!(cfg.proc_watch_allow_cmd, vec!["python -m health"]);
         assert_eq!(parse_signal(&cfg.proc_watch_signal), enforce::Signal::Kill);

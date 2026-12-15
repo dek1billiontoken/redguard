@@ -4,15 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="same-origin">
-<title>redguard · log in</title>
+<title>redguard · Sign In</title>
+<link rel="icon" href="/static/redguard.png">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body class="login-page">
 <main class="login">
-  <h1><span class="mark" aria-hidden="true"></span>redguard</h1>
+  <div class="login-head">
+    <img src="/static/redguard.png" alt="" width="36" height="36" class="brand-logo">
+    <div>
+      <h1>redguard<span class="brand-dot">.</span></h1>
+      <p class="muted">Security Operations &amp; Guard Console</p>
+    </div>
+  </div>
   <form method="post" action="/login">
     <label for="token">Login token <span class="th">· โทเค็นเข้าสู่ระบบ</span></label>
-    <input id="token" name="token" type="password" autocomplete="off" required autofocus spellcheck="false">
+    <input id="token" name="token" type="password" autocomplete="off" required autofocus spellcheck="false" placeholder="Paste token from token_file">
     {{error}}
     <button type="submit">Log in · เข้าสู่ระบบ</button>
   </form>

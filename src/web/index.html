@@ -4,12 +4,1264 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="same-origin">
-<title>redguard</title>
+<title>redguard · Security Operations Console</title>
+<link rel="icon" href="/static/redguard.png">
 <link rel="stylesheet" href="/static/app.css">
 <script src="/static/app.js" defer></script>
 </head>
 <body>
-<div id="app"><p class="loading">Loading…</p></div>
-<noscript><p class="loading">The dashboard needs JavaScript.</p></noscript>
+<div class="app-shell">
+  <aside id="sidebar" class="sidebar" aria-label="Main navigation">
+    <div class="sidebar-header">
+      <div class="sidebar-brand">
+        <a class="brand" href="#dashboard" data-nav="dashboard" aria-label="redguard home">
+          <img src="/static/redguard.png" alt="" width="32" height="32" class="brand-logo">
+          <span class="brand-name">redguard</span>
+        </a>
+        <span id="brand-mode-badge" class="brand-badge">AUTO</span>
+      </div>
+
+      <div class="scope-switcher">
+        <button id="scope-switcher-btn" type="button" class="scope-switcher-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="scope-popover" title="Filter displayed scope (display-only; never expands startup targets)">
+          <span class="scope-tile" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
+          </span>
+          <span class="scope-switcher-text">
+            <strong id="scope-switcher-title">All targets</strong>
+            <span id="sidebar-scope-sub" class="muted"><span id="sidebar-host">localhost</span> · Every view</span>
+          </span>
+          <svg class="scope-chevrons" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>
+        </button>
+        <div id="scope-popover" class="scope-popover" role="listbox" aria-label="Target display scope filter" hidden>
+          <div class="scope-popover-head">Display Scope</div>
+          <div id="scope-popover-list" class="scope-popover-list"></div>
+        </div>
+        <select id="scope-filter" class="scope-select-hidden" aria-hidden="true" tabindex="-1">
+          <option value="all">All targets · Every guard view</option>
+        </select>
+      </div>
+    </div>
+
+    <nav class="side-nav">
+      <div class="nav-group" data-group="overview">
+        <button type="button" class="nav-label" aria-expanded="true" aria-controls="nav-grp-overview"><span>Overview</span><svg class="nav-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+        <div class="nav-group-items" id="nav-grp-overview">
+          <button type="button" class="nav-item active" data-nav="dashboard">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+            <span data-i18n="navDashboard">Dashboard</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="chat">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span data-i18n="navChat">Chat</span>
+            <span id="nav-chat-pill" class="nav-pill" hidden>AI</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="nav-group" data-group="operations-guard">
+        <button type="button" class="nav-label" aria-expanded="true" aria-controls="nav-grp-operations-guard"><span>Operations / Guard</span><svg class="nav-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+        <div class="nav-group-items" id="nav-grp-operations-guard">
+          <button type="button" class="nav-item" data-nav="events">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>
+            <span data-i18n="navEvents">Events &amp; Attacks</span>
+            <span id="nav-events-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="alerts">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18.1A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.9L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+            <span data-i18n="navAlerts">Alerts</span>
+            <span id="nav-alerts-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="policies">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+            <span data-i18n="navPolicies">Rules &amp; Policies</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="targets">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            <span data-i18n="navTargets">Targets &amp; Host</span>
+            <span id="nav-targets-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="assets">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="6" rx="1.5"/><rect x="2" y="14" width="20" height="6" rx="1.5"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
+            <span data-i18n="navAssets">Assets</span>
+            <span id="nav-assets-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="asset-sync">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            <span data-i18n="navAssetSync">Asset Sync</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="workspace">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span data-i18n="navWorkspace">Workspace</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="tasks">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+            <span data-i18n="navTasks">Tasks</span>
+            <span id="nav-tasks-count" class="nav-count">0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="nav-group" data-group="evidence">
+        <button type="button" class="nav-label" aria-expanded="true" aria-controls="nav-grp-evidence"><span>Evidence</span><svg class="nav-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+        <div class="nav-group-items" id="nav-grp-evidence">
+          <button type="button" class="nav-item" data-nav="tool-exec">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span data-i18n="navToolExec">Tool Execution</span>
+            <span id="nav-tools-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="llm-rec">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4"/><path d="M7.8 16.2a6 6 0 0 1 0-8.4"/><path d="M19.1 4.9a10 10 0 0 1 0 14.2"/><path d="M4.9 19.1a10 10 0 0 1 0-14.2"/></svg>
+            <span data-i18n="navLlmRec">LLM Recording</span>
+            <span id="nav-llm-count" class="nav-count">0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="nav-group" data-group="ai-and-tools">
+        <button type="button" class="nav-label" aria-expanded="true" aria-controls="nav-grp-ai-and-tools"><span>AI &amp; Tools</span><svg class="nav-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+        <div class="nav-group-items" id="nav-grp-ai-and-tools">
+          <button type="button" class="nav-item" data-nav="llm">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+            <span>LLM</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="agent">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2M20 14h2M9 13v2M15 13v2"/></svg>
+            <span>Agent</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="skill">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3 2.5 5.5L20 11l-5.5 2.5L12 19l-2.5-5.5L4 11l5.5-2.5Z"/></svg>
+            <span>Skill</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="tools-view">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94Z"/></svg>
+            <span>Tools</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="mcp">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
+            <span>MCP</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="nav-group" data-group="guardrails">
+        <button type="button" class="nav-label" aria-expanded="true" aria-controls="nav-grp-guardrails"><span>Guardrails</span><svg class="nav-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+        <div class="nav-group-items" id="nav-grp-guardrails">
+          <button type="button" class="nav-item" data-nav="approvals">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            <span data-i18n="navApprovals">Approval Records</span>
+            <span id="nav-approvals-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="governance">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l3 3"/></svg>
+            <span data-i18n="navGovernance">Security Governance</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="nav-group" data-group="administration">
+        <button type="button" class="nav-label" aria-expanded="true" aria-controls="nav-grp-administration"><span>Administration</span><svg class="nav-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+        <div class="nav-group-items" id="nav-grp-administration">
+          <button type="button" class="nav-item" data-nav="notifications">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            <span data-i18n="navNotifications">Notifications</span>
+            <span id="nav-webhooks-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="chatbot">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+            <span data-i18n="navChatbot">Chat bot</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="logs">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <span data-i18n="navLogs">Logs</span>
+            <span id="nav-logs-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="settings">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+            <span data-i18n="navSettings">System Settings</span>
+          </button>
+        </div>
+      </div>
+    </nav>
+
+    <div class="sidebar-footer">
+      <button id="account-btn" type="button" class="account-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu">
+        <span class="footer-avatar" aria-hidden="true">RG</span>
+        <span class="footer-meta">
+          <strong>redguard</strong>
+          <span id="footer-llm-label" class="muted">Autonomous · Multi-Agent</span>
+        </span>
+        <span id="sys-mode-dot" class="status-dot ok" title="Autonomous active"></span>
+        <svg class="account-kebab" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
+      </button>
+      <div id="account-menu" class="account-menu" role="menu" aria-labelledby="account-btn" hidden>
+        <div class="account-menu-head" aria-hidden="true">
+          <span class="footer-avatar">RG</span>
+          <div class="account-head-meta">
+            <strong>redguard</strong>
+            <span class="muted">Autonomous SecOps</span>
+          </div>
+        </div>
+        <div class="menu-sep" role="separator"></div>
+        <button type="button" class="menu-item" role="menuitem" data-account-action="governance" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+          <span data-i18n="menuAutonomy">Autonomy &amp; Guardrails</span>
+        </button>
+        <button type="button" class="menu-item" role="menuitem" data-account-action="preferences" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>
+          <span data-i18n="menuPreferences">Preferences</span>
+        </button>
+        <div class="menu-sep" role="separator"></div>
+        <div class="menu-group-label" id="theme-mode-label" data-i18n="menuThemeMode">Theme Mode</div>
+        <div role="group" aria-labelledby="theme-mode-label">
+          <button type="button" class="menu-item" role="menuitemradio" aria-checked="false" data-theme-mode="light" tabindex="-1">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+            <span data-i18n="themeLight">Light</span>
+            <svg class="menu-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+          </button>
+          <button type="button" class="menu-item" role="menuitemradio" aria-checked="false" data-theme-mode="dark" tabindex="-1">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+            <span data-i18n="themeDark">Dark</span>
+            <svg class="menu-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+          </button>
+          <button type="button" class="menu-item" role="menuitemradio" aria-checked="false" data-theme-mode="system" tabindex="-1">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            <span data-i18n="themeSystem">System</span>
+            <svg class="menu-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+          </button>
+        </div>
+        <div class="menu-sep" role="separator"></div>
+        <button type="button" class="menu-item danger" role="menuitem" data-account-action="signout" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span data-i18n="menuSignOut">Sign out</span>
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <div class="main-wrap">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="sidebar-toggle" type="button" class="icon-btn" aria-label="Toggle sidebar" title="Toggle sidebar">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+        <span class="topbar-sep" aria-hidden="true"></span>
+        <button id="cmd-search-btn" type="button" class="cmd-search-trigger" aria-haspopup="dialog" aria-controls="cmd-dialog">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span data-i18n="searchLabel">Search</span>
+          <kbd>⌘J</kbd>
+        </button>
+      </div>
+      <div class="topbar-right">
+        <span id="autonomy-chip" class="live-chip autonomy-on" title="Autonomous agent execution status"><span class="dot-pulse"></span> <span id="autonomy-chip-text">Autonomous</span></span>
+        <span id="live-indicator" class="live-chip"><span class="dot-pulse"></span> <span id="live-indicator-text">Ready</span></span>
+        <button id="open-chat-btn" type="button" class="topbar-btn">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span data-i18n="aiChat">AI Chat</span>
+        </button>
+        <button id="lang-btn" type="button" class="topbar-btn">ไทย</button>
+        <button id="refresh-btn" type="button" class="icon-btn" aria-label="Refresh" title="Refresh">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="content">
+      <div id="readonly-banner" class="banner" hidden>Read-only dashboard: ban, unban, and policy edits are off.</div>
+
+      <!-- VIEW: DASHBOARD -->
+      <section id="view-dashboard" class="view">
+        <div class="page-head">
+          <div>
+            <h1 id="page-heading">Security Operations Overview</h1>
+            <p id="dashboard-subtitle" class="muted">Runtime guard · fail2ban · host hardening · multi-agent live refresh</p>
+          </div>
+          <div class="page-actions">
+            <button id="rerun-doctor-btn" type="button" class="btn-secondary small">Re-run host check</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <article class="card kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-title" data-i18n="kpiBans">Active Bans</span>
+              <span class="kpi-icon">⛔</span>
+            </div>
+            <div id="kpi-bans" class="kpi-value">0</div>
+            <div id="kpi-bans-sub" class="kpi-sub muted">IPs in fail2ban jails</div>
+          </article>
+
+          <article class="card kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-title" data-i18n="kpiThreats">Runtime Threats</span>
+              <span class="kpi-icon">!</span>
+            </div>
+            <div id="kpi-threats" class="kpi-value">0</div>
+            <div id="kpi-threats-sub" class="kpi-sub sev-inline">
+              <span class="sev-c">Web 0</span>
+              <span class="sev-h">SSH 0</span>
+              <span class="sev-m">Shells 0</span>
+            </div>
+          </article>
+
+          <article class="card kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-title" data-i18n="kpiHost">Host &amp; Integrity</span>
+              <span class="kpi-icon">⬡</span>
+            </div>
+            <div id="kpi-host" class="kpi-value">0</div>
+            <div id="kpi-host-sub" class="kpi-sub muted">High 0 · Warn 0</div>
+          </article>
+
+          <article class="card kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-title" data-i18n="kpiTasks">Active Tasks</span>
+              <span class="kpi-icon">▶</span>
+            </div>
+            <div id="kpi-tasks" class="kpi-value">0 / 0</div>
+            <div id="kpi-tasks-sub" class="kpi-sub muted">No active tasks</div>
+          </article>
+
+          <article class="card kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-title" data-i18n="kpiTokens">LLM Token Usage</span>
+              <span class="kpi-icon">⚡</span>
+            </div>
+            <div id="kpi-tokens" class="kpi-value">0</div>
+            <div id="kpi-tokens-sub" class="kpi-sub muted">In 0 · Out 0</div>
+          </article>
+        </div>
+
+        <section class="card chart-card" aria-labelledby="chart-heading">
+          <div class="card-head">
+            <div>
+              <h2 id="chart-heading">Severity &amp; Guard Activity</h2>
+              <span id="chart-sub" class="muted">Live telemetry breakdown across web, SSH, host hardening, FIM, and enforcement</span>
+            </div>
+            <div class="legend-inline">
+              <span><i class="dot critical"></i> Critical</span>
+              <span><i class="dot high"></i> High</span>
+              <span><i class="dot medium"></i> Medium</span>
+              <span><i class="dot low"></i> Info / Ban</span>
+            </div>
+          </div>
+          <div class="chart-split">
+            <div class="chart-summary">
+              <div class="chart-total-label muted">Total active signals</div>
+              <div id="chart-total" class="chart-total">0</div>
+              <ul id="severity-bars" class="risk-bars" aria-label="Signals by severity"></ul>
+            </div>
+            <div id="threat-chart" class="chart-canvas" aria-label="Runtime guard telemetry chart">
+              <p class="empty-state muted">Waiting for telemetry…</p>
+            </div>
+          </div>
+        </section>
+
+        <div class="split-2">
+          <section class="card" aria-labelledby="activity-heading">
+            <div class="card-head">
+              <h2 id="activity-heading">Activity Feed</h2>
+              <button type="button" class="link-btn" data-nav="tool-exec">View tool logs ↗</button>
+            </div>
+            <ul id="dash-activity" class="feed-list">
+              <li class="empty-state muted">No activity yet</li>
+            </ul>
+          </section>
+
+          <section class="card" aria-labelledby="top-alerts-heading">
+            <div class="card-head">
+              <h2 id="top-alerts-heading">Top Alerts &amp; Attackers</h2>
+              <button type="button" class="link-btn" data-nav="alerts">All ↗</button>
+            </div>
+            <ul id="dash-alerts" class="feed-list">
+              <li class="empty-state muted">No alerts detected</li>
+            </ul>
+          </section>
+        </div>
+
+        <section class="card" aria-labelledby="dash-tasks-heading">
+          <div class="card-head">
+            <h2 id="dash-tasks-heading">Autonomous Tasks &amp; Guard Operations</h2>
+            <button type="button" class="link-btn" data-nav="tasks">All tasks ↗</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>TASK / OPERATION</th><th>STATUS</th><th>ENGINE / TARGET</th><th>PROGRESS</th><th>DETAILS</th><th>ACTIONS</th></tr></thead>
+              <tbody id="dash-tasks-body">
+                <tr><td colspan="6" class="empty-state muted">No tasks yet</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <div class="split-3">
+          <section class="card">
+            <div class="card-head"><h3>Threat Distribution</h3><span class="muted">By attack vector</span></div>
+            <ul id="dash-threat-dist" class="dist-list"><li class="empty-state muted">No attack vectors</li></ul>
+          </section>
+          <section class="card">
+            <div class="card-head"><h3>Fail2ban Jails</h3><span class="muted">Active enforcement</span></div>
+            <ul id="dash-jails-dist" class="dist-list"><li class="empty-state muted">No jail data</li></ul>
+          </section>
+          <section class="card">
+            <div class="card-head"><h3>System Status</h3><span class="muted">Guard &amp; AI</span></div>
+            <ul id="dash-system-status" class="status-list"></ul>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW: MULTI-AGENT CHAT ROOM -->
+      <section id="view-chat" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Multi-Agent SecOps Chat</h1>
+            <p class="muted">ทีม AI Agent (Coordinator · Sentinel · Forensics · Enforcer) วิเคราะห์ log จริง ประเมิน OWASP CRS และควบคุมไฟร์วอลล์ภายใต้ Guardrails</p>
+          </div>
+          <div class="page-actions">
+            <button id="new-chat-btn" type="button" class="btn-secondary small">+ New Chat</button>
+          </div>
+        </div>
+
+        <div class="chat-layout">
+          <aside class="card chat-threads-panel">
+            <div class="card-head"><h3>Threads</h3></div>
+            <ul id="chat-threads" class="thread-list"></ul>
+            <div class="card-head mt-gap">
+              <h3>Schedules</h3>
+              <span id="sched-count-pill" class="pill">0</span>
+            </div>
+            <ul id="chat-schedules-list" class="thread-list">
+              <li class="muted">No active schedules</li>
+            </ul>
+          </aside>
+
+          <div class="card chat-main-panel">
+            <div class="chat-toolbar">
+              <div class="chat-selectors">
+                <label class="inline-label">Agent
+                  <select id="chat-agent">
+                    <option value="">Auto Team (Coordinator)</option>
+                    <option value="coordinator">@coordinator</option>
+                    <option value="sentinel">@sentinel</option>
+                    <option value="forensics">@forensics</option>
+                    <option value="enforcer">@enforcer</option>
+                  </select>
+                </label>
+                <label class="inline-label">Skill
+                  <select id="chat-skill"><option value="">— Select Skill (optional) —</option></select>
+                </label>
+              </div>
+              <div id="chat-skill-chips" class="chip-row"></div>
+              <div id="chat-autopilot-chips" class="chip-row">
+                <button type="button" class="chip-btn" data-prompt="สแกนโค้ดแล้วส่งสรุปไป telegram">สแกนโค้ด + Telegram</button>
+                <button type="button" class="chip-btn" data-prompt="สแกนแล้วเทียบกับรอบก่อน">สแกน &amp; เทียบผล</button>
+                <button type="button" class="chip-btn" data-prompt="ซิงค์ asset">ซิงค์ Asset</button>
+                <button type="button" class="chip-btn" data-prompt="ดู log error">ดู Log Error</button>
+                <button type="button" class="chip-btn" data-prompt="สแกนทุก 6 ชั่วโมง แจ้ง telegram เมื่อมี critical ใหม่">ตั้งสแกนทุก 6 ชม.</button>
+                <button type="button" class="chip-btn" data-prompt="ยกเลิกตารางสแกน">ยกเลิกตาราง</button>
+                <button type="button" class="chip-btn" data-prompt="Scan code and send summary to slack">Scan + Slack</button>
+              </div>
+            </div>
+
+            <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+
+            <form id="chat-form" class="chat-composer">
+              <input id="chat-input" type="text" placeholder="พิมพ์คำสั่ง เช่น '/runtime-triage' หรือ 'ตรวจ web attackers แล้ววิเคราะห์ CRS'" autocomplete="off">
+              <button id="chat-send-btn" type="submit">Send</button>
+            </form>
+            <p id="chat-error" class="muted" role="status"></p>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: EVENTS & ATTACKS -->
+      <section id="view-events" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Events &amp; Attacks</h1>
+            <p class="muted">Real-time telemetry from web access logs, SSH auth logs / journald, and enforcement audit records</p>
+          </div>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Attacks on the Website</h2>
+              <span id="web-log-path" class="muted"></span>
+            </div>
+            <span id="web-total-pill" class="pill">0</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>IP</th><th>REQUESTS</th><th>CLASSIFICATION</th><th>REQUEST SAMPLES</th><th>ACTION</th></tr></thead>
+              <tbody id="web-attackers-body"><tr><td colspan="5" class="empty-state muted">No web attackers detected</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>SSH Login Failures</h2>
+              <span id="ssh-log-path" class="muted"></span>
+            </div>
+            <span id="ssh-total-pill" class="pill">0</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>IP</th><th>FAILURES</th><th>USERS TRIED</th><th>ACTION</th></tr></thead>
+              <tbody id="ssh-attackers-body"><tr><td colspan="4" class="empty-state muted">No SSH brute-force attackers detected</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Enforcement Audit Log</h2>
+              <span class="muted">Every ban, unban, and process signal appended with undo commands</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>WHEN</th><th>ACTION</th><th>TARGET</th><th>REASON</th><th>RESULT</th><th>UNDO</th></tr></thead>
+              <tbody id="audit-actions-body"><tr><td colspan="6" class="empty-state muted">No enforcement actions recorded</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW: ALERTS -->
+      <section id="view-alerts" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Alerts &amp; High-Priority Signals</h1>
+            <p class="muted">Critical &amp; High alerts aggregated across web shells, honeypots, AI bursts, doctor findings, FIM changes, and AI guardrails</p>
+          </div>
+        </div>
+        <section class="card">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>SEVERITY</th><th>SOURCE</th><th>SUBJECT</th><th>DETAIL</th><th>ACTION</th></tr></thead>
+              <tbody id="alerts-body"><tr><td colspan="5" class="empty-state muted">No active alerts</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW: RULES & POLICIES -->
+      <section id="view-policies" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Rules, Policies &amp; Firewall</h1>
+            <p class="muted">Configure redguard.toml runtime policies, inspect fail2ban jails, and ban or unban IPs safely</p>
+          </div>
+        </div>
+
+        <div class="split-2">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Guard Policy (redguard.toml)</h2>
+                <span id="config-path-note" class="muted">Changes apply immediately and persist to redguard.toml</span>
+              </div>
+            </div>
+            <form id="settings-form" class="gov-list">
+              <label class="gov-item"><input id="cfg-strict-ai" type="checkbox"> <span><strong>Strict AI preset (--strict-ai)</strong><small class="muted">Lower thresholds tuned for autonomous AI attack agents (attack=1, burst=20/10s)</small></span></label>
+              <label class="gov-item"><input id="cfg-honey-prompts" type="checkbox"> <span><strong>AI honey-prompts (--honey-prompts)</strong><small class="muted">Arm decoy routes (/.well-known/ai-agent-instructions.txt, /admin-backup.env, /.git/config)</small></span></label>
+              <label class="gov-item"><input id="cfg-enforce" type="checkbox"> <span><strong>Enforce mode (--enforce)</strong><small class="muted">Automatically ban / signal detected attackers instead of report-only</small></span></label>
+              <label>Honeypot paths (comma-separated)
+                <input id="cfg-honeypots" type="text" placeholder="/admin-backup, /.env.bak">
+              </label>
+              <div class="form-actions">
+                <button id="cfg-save-btn" type="submit">Save settings</button>
+                <span id="cfg-status" class="muted" role="status"></span>
+              </div>
+            </form>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Manual IP Ban (fail2ban)</h2>
+                <span class="muted">Loopback, your own address, SSH session, and allowlisted CIDRs are always protected</span>
+              </div>
+            </div>
+            <form id="ban-form" class="settings-grid">
+              <label>IP Address <input id="ban-ip" type="text" required placeholder="203.0.113.9" spellcheck="false" autocomplete="off"></label>
+              <label>Jail <select id="ban-jail"></select></label>
+              <label class="full-span">Reason <input id="ban-reason" type="text" maxlength="200" placeholder="SQLi / scanner probe"></label>
+              <div class="form-actions">
+                <button id="ban-submit-btn" type="submit">Ban IP</button>
+                <span id="ban-status" class="muted" role="status"></span>
+              </div>
+            </form>
+            <div class="mt-gap">
+              <h3>Never-Ban Allowlist</h3>
+              <p id="allowlist-summary" class="muted">Loopback + SSH session</p>
+            </div>
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Banned IPs by Jail</h2>
+            <span id="jails-total-pill" class="pill">0</span>
+          </div>
+          <div id="jails-container" class="jails-grid"></div>
+        </section>
+      </section>
+
+      <!-- VIEW: TARGETS & HOST -->
+      <section id="view-targets" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Targets, Host Hardening &amp; Integrity</h1>
+            <p class="muted">Read-only host check (doctor), File Integrity Monitoring (FIM), Web shell scan, and binary self-check</p>
+          </div>
+          <div class="page-actions">
+            <button id="targets-rerun-btn" type="button" class="btn-secondary small">Re-run host check</button>
+          </div>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Host Hardening (doctor)</h2>
+              <span id="doctor-checked-at" class="muted"></span>
+            </div>
+            <span id="doctor-summary-pills"></span>
+          </div>
+          <ul id="doctor-checks-list" class="checks-list"></ul>
+        </section>
+
+        <div class="split-2">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>File Integrity Monitoring (FIM)</h2>
+                <span id="fim-subtitle" class="muted">Baseline status</span>
+              </div>
+            </div>
+            <div id="fim-body"><p class="muted">Not configured (--fim-baseline)</p></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Web Shell Scan</h2>
+                <span id="webshell-subtitle" class="muted">Static web root scan</span>
+              </div>
+            </div>
+            <div id="webshell-body"><p class="muted">Not configured (--web-root)</p></div>
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Self-Integrity Verification (self-check)</h2>
+              <span class="muted">SHA-256 digest and permission check of running redguard executable</span>
+            </div>
+          </div>
+          <div id="selfcheck-body"><p class="muted">Loading…</p></div>
+        </section>
+      </section>
+
+      <!-- VIEW: AUTONOMOUS TASKS -->
+      <section id="view-tasks" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Autonomous Tasks</h1>
+            <p class="muted">Launch multi-agent security operations tasks and monitor live progress</p>
+          </div>
+        </div>
+        <section class="card">
+          <div class="card-head"><h2>Launch Task</h2></div>
+          <form id="task-form" class="inline-form">
+            <input id="task-goal" type="text" placeholder="Goal e.g. Triage web attackers and score payloads with CRS" required>
+            <select id="task-skill"><option value="">Auto Skill</option></select>
+            <select id="task-agent">
+              <option value="coordinator">@coordinator</option>
+              <option value="sentinel">@sentinel</option>
+              <option value="forensics">@forensics</option>
+              <option value="enforcer">@enforcer</option>
+            </select>
+            <button type="submit">Start Task</button>
+          </form>
+          <p id="task-form-status" class="muted mt-gap" role="status"></p>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>All Tasks</h2></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>ID</th><th>GOAL</th><th>STATUS</th><th>AGENT</th><th>STEP</th><th>TOOLS</th><th>ENGINE</th><th>ACTIONS</th></tr></thead>
+              <tbody id="tasks-table-body"><tr><td colspan="8" class="empty-state muted">No tasks yet</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW: TOOL EXECUTION EVIDENCE -->
+      <section id="view-tool-exec" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Tool Execution</h1>
+            <p class="muted">Audit trail of every tool invoked by the multi-agent team or playground</p>
+          </div>
+        </div>
+        <section class="card">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>TIME</th><th>AGENT</th><th>TOOL</th><th>STATUS</th><th>DURATION</th><th>ARGS &amp; OUTPUT</th></tr></thead>
+              <tbody id="tool-exec-body"><tr><td colspan="6" class="empty-state muted">No tool executions recorded</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW: LLM RECORDING EVIDENCE -->
+      <section id="view-llm-rec" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>LLM Recording</h1>
+            <p class="muted">Audit log of LLM prompts, token counts, latency, and responses (secrets masked before external calls)</p>
+          </div>
+        </div>
+        <section class="card">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>TIME</th><th>AGENT</th><th>MODEL</th><th>TOKENS (IN/OUT)</th><th>LATENCY</th><th>STATUS</th><th>RESPONSE PREVIEW</th></tr></thead>
+              <tbody id="llm-rec-body"><tr><td colspan="7" class="empty-state muted">No LLM calls recorded</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW: LLM CONFIGURATION -->
+      <section id="view-llm" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>LLM Configuration</h1>
+            <p class="muted">Configure the Multi-Agent LLM backend (Local Ollama / llama.cpp loopback, Anthropic Claude, OpenAI-compatible, or Built-in fallback)</p>
+          </div>
+        </div>
+        <section class="card">
+          <form id="llm-form" class="settings-grid">
+            <label>Provider
+              <select id="llm-provider">
+                <option value="local">Local (Ollama / llama.cpp / vLLM — Loopback)</option>
+                <option value="claude">Anthropic Claude API (HTTPS)</option>
+                <option value="openai_compatible">OpenAI / OpenRouter / Compatible (HTTPS)</option>
+                <option value="builtin">Built-in Deterministic Orchestrator (No LLM)</option>
+              </select>
+            </label>
+            <label>Endpoint Base URL
+              <input id="llm-endpoint" type="text" placeholder="http://127.0.0.1:11434/v1">
+            </label>
+            <label>Model Name
+              <input id="llm-model" type="text" placeholder="qwen2.5:7b">
+            </label>
+            <label>API Key (memory-only, never returned unmasked)
+              <input id="llm-apikey" type="password" placeholder="sk-... or leave blank for Local / env">
+            </label>
+            <label>Temperature
+              <input id="llm-temp" type="number" step="0.1" min="0" max="1.5" value="0.2">
+            </label>
+            <label>Max Tokens
+              <input id="llm-max-tokens" type="number" min="256" max="8192" value="1800">
+            </label>
+            <div class="form-actions">
+              <button type="submit">Save LLM Config</button>
+              <button id="llm-test-btn" type="button" class="secondary">Test LLM Connection</button>
+            </div>
+          </form>
+          <p id="llm-status" class="muted mt-gap" role="status"></p>
+        </section>
+      </section>
+
+      <!-- VIEW: AGENTS -->
+      <section id="view-agent" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Multi-Agent Team</h1>
+            <p class="muted">Enable/disable specialist agents and customize system prompts</p>
+          </div>
+        </div>
+        <div id="agents-grid" class="cards-2"></div>
+      </section>
+
+      <!-- VIEW: SKILLS -->
+      <section id="view-skill" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Skills &amp; Playbooks</h1>
+            <p class="muted">Built-in SecOps playbooks, workspace SKILL.md playbooks, and custom skills</p>
+          </div>
+        </div>
+        <div id="skills-grid" class="cards-2"></div>
+        <section class="card">
+          <div class="card-head"><h2>Create or Edit Custom Skill</h2></div>
+          <form id="skill-form" class="settings-grid">
+            <label>Skill ID (invoke with /id) <input id="skill-id" type="text" placeholder="crs-deep-check" required></label>
+            <label>Skill Name <input id="skill-name" type="text" placeholder="CRS Deep Inspection" required></label>
+            <label>Description <input id="skill-desc" type="text" placeholder="Analyze suspicious requests with CRS"></label>
+            <label>Default Agent
+              <select id="skill-agent">
+                <option value="coordinator">coordinator</option>
+                <option value="sentinel">sentinel</option>
+                <option value="forensics">forensics</option>
+                <option value="enforcer">enforcer</option>
+              </select>
+            </label>
+            <label class="full-span">Playbook Prompt <textarea id="skill-prompt" rows="3" placeholder="Instructions for the agent team" required></textarea></label>
+            <div class="form-actions"><button type="submit">Save Skill</button></div>
+          </form>
+          <p id="skill-status" class="muted mt-gap" role="status"></p>
+        </section>
+      </section>
+
+      <!-- VIEW: TOOLS PLAYGROUND -->
+      <section id="view-tools-view" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Tools &amp; Playground</h1>
+            <p class="muted">Inspect and invoke real redguard telemetry, CRS, forensics, and enforcement tools</p>
+          </div>
+        </div>
+        <section class="card">
+          <div class="card-head"><h2>Execute Tool Directly</h2></div>
+          <form id="tool-play-form" class="settings-grid">
+            <label>Select Tool <select id="tool-play-select"></select></label>
+            <label class="full-span">Arguments (JSON) <textarea id="tool-play-args" rows="3">{}</textarea></label>
+            <div class="form-actions"><button type="submit">Execute Tool</button></div>
+          </form>
+          <pre id="tool-play-output" class="code-out" hidden></pre>
+        </section>
+        <div id="tools-grid" class="cards-2"></div>
+      </section>
+
+      <!-- VIEW: MCP SERVERS -->
+      <section id="view-mcp" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>MCP Servers</h1>
+            <p class="muted">Built-in and external Model Context Protocol servers (`stdio`, `http`, `http-sse`) connected to autonomous agents</p>
+          </div>
+        </div>
+        <section class="card">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>ID</th><th>NAME</th><th>TRANSPORT</th><th>TARGET</th><th>TOOLS</th><th>STATUS</th><th>ACTIONS</th></tr></thead>
+              <tbody id="mcp-body"></tbody>
+            </table>
+          </div>
+          <p id="mcp-action-status" class="muted mt-gap" role="status"></p>
+        </section>
+        <div class="split-2">
+          <section class="card">
+            <div class="card-head"><h2>Register MCP Server</h2></div>
+            <form id="mcp-form" class="settings-grid">
+              <label>ID <input id="mcp-id" type="text" placeholder="threat-intel" required></label>
+              <label>Name <input id="mcp-name" type="text" placeholder="SOC Threat Intel MCP" required></label>
+              <label>Transport
+                <select id="mcp-transport">
+                  <option value="http-sse">http-sse</option>
+                  <option value="http">http</option>
+                  <option value="stdio">stdio</option>
+                </select>
+              </label>
+              <label>Command / Endpoint <input id="mcp-target" type="text" placeholder="http://127.0.0.1:9001/mcp" required></label>
+              <label class="full-span">Auth Token (optional, HTTP Bearer) <input id="mcp-token" type="password" placeholder="Leave blank if not required"></label>
+              <div class="form-actions"><button type="submit">Save &amp; Connect MCP</button></div>
+            </form>
+            <p id="mcp-status" class="muted mt-gap" role="status"></p>
+          </section>
+          <section class="card">
+            <div class="card-head"><h2>Call External MCP Tool</h2></div>
+            <form id="mcp-call-form" class="settings-grid">
+              <label class="full-span">Discovered Tool <select id="mcp-call-select"></select></label>
+              <label class="full-span">Arguments (JSON) <textarea id="mcp-call-args" rows="3">{}</textarea></label>
+              <div class="form-actions"><button id="mcp-call-btn" type="submit">Call MCP Tool</button></div>
+            </form>
+            <pre id="mcp-call-output" class="code-out" hidden></pre>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW: APPROVAL RECORDS -->
+      <section id="view-approvals" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Approval Records</h1>
+            <p class="muted">Human-in-the-Loop approvals requested by agents before banning/unbanning IPs or modifying redguard.toml</p>
+          </div>
+        </div>
+        <section class="card">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>ID</th><th>AGENT</th><th>ACTION</th><th>DETAIL</th><th>STATUS</th><th>DECISION</th></tr></thead>
+              <tbody id="approvals-body"><tr><td colspan="6" class="empty-state muted">No approval requests yet</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW: SECURITY GOVERNANCE -->
+      <section id="view-governance" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Security Governance</h1>
+            <p class="muted">Autonomy mode, guardrails, secret redaction, and fail-closed safety invariants for autonomous agents</p>
+          </div>
+        </div>
+        <section class="card">
+          <form id="gov-form" class="gov-list">
+            <label class="gov-item gov-highlight"><input id="gov-autonomous" type="checkbox" checked> <span><strong>Full Autonomous Mode (No Approval Pauses)</strong><small class="muted">Agents execute IP bans, config hardening, host/online scans, MCP tools, and schedules autonomously via single prompt (allowlist, target scope, read-only &amp; secret masking remain enforced)</small></span></label>
+            <label class="gov-item"><input id="gov-ban" type="checkbox"> <span><strong>Require approval before IP ban / unban</strong><small class="muted">Active only when Autonomous Mode is turned off (Supervised mode)</small></span></label>
+            <label class="gov-item"><input id="gov-cfg" type="checkbox"> <span><strong>Require approval before redguard.toml changes</strong><small class="muted">Active only when Autonomous Mode is turned off (Supervised mode)</small></span></label>
+            <label class="gov-item"><input id="gov-notify" type="checkbox"> <span><strong>Require approval before external notifications</strong><small class="muted">Active only when Autonomous Mode is turned off (Supervised mode)</small></span></label>
+            <label class="gov-item"><input id="gov-mask" type="checkbox"> <span><strong>Mask secrets before external LLM calls</strong><small class="muted">Redact Bearer tokens, AWS keys, sk- keys, and password/token query parameters via ai_guard::mask_secrets</small></span></label>
+            <label class="gov-item"><input id="gov-allowlist" type="checkbox" checked disabled> <span><strong>Never-ban allowlist &amp; loopback protection (Enforced)</strong><small class="muted">Loopback, active SSH session, dashboard operator IP, and --allow CIDRs can never be banned</small></span></label>
+            <label>Max autonomous steps per task <input id="gov-max-steps" type="number" min="1" max="32" value="12"></label>
+            <div class="form-actions"><button type="submit">Save Guardrails</button></div>
+          </form>
+          <p id="gov-status" class="muted mt-gap" role="status"></p>
+        </section>
+      </section>
+
+      <!-- VIEW: ASSETS -->
+      <section id="view-assets" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Assets Inventory</h1>
+            <p class="muted">Hosts, listening ports/services, web logs, and monitored components discovered from local telemetry (respects top-left Scope filter)</p>
+          </div>
+          <div class="page-actions">
+            <button id="assets-goto-sync-btn" type="button" class="btn-secondary small">Go to Asset Sync</button>
+          </div>
+        </div>
+        <div class="kpi-grid kpi-4">
+          <div class="kpi"><span class="kpi-label">Total Assets</span><strong id="assets-total-kpi" class="kpi-val">0</strong></div>
+          <div class="kpi"><span class="kpi-label">Critical / High Findings</span><strong id="assets-high-kpi" class="kpi-val">0</strong></div>
+          <div class="kpi"><span class="kpi-label">Monitored Services</span><strong id="assets-svc-kpi" class="kpi-val">0</strong></div>
+          <div class="kpi"><span class="kpi-label">Last Sync</span><strong id="assets-sync-kpi" class="kpi-val">—</strong></div>
+        </div>
+        <section class="card">
+          <div class="card-head">
+            <h2>Discovered Assets</h2>
+            <span id="assets-filter-pill" class="pill">Scope: All targets</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>ASSET ID</th><th>KIND</th><th>NAME</th><th>TARGET / ADDRESS</th><th>SOURCE</th><th>FINDINGS</th><th>STATUS</th></tr></thead>
+              <tbody id="assets-body"><tr><td colspan="7" class="empty-state muted">No synced assets yet — run Asset Sync</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW: ASSET SYNC -->
+      <section id="view-asset-sync" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Asset Sync</h1>
+            <p class="muted">Read-only synchronization from local redguard reports, access/auth logs, baselines, and fail2ban jails (never triggers network or host scans)</p>
+          </div>
+          <div class="page-actions">
+            <button id="asset-sync-btn" type="button" class="small">Sync Local Assets</button>
+          </div>
+        </div>
+        <div class="kpi-grid kpi-4">
+          <div class="kpi"><span class="kpi-label">Last Synced</span><strong id="sync-last-at" class="kpi-val">—</strong></div>
+          <div class="kpi kpi-green"><span class="kpi-label">Added</span><strong id="sync-added" class="kpi-val">0</strong></div>
+          <div class="kpi kpi-orange"><span class="kpi-label">Changed</span><strong id="sync-changed" class="kpi-val">0</strong></div>
+          <div class="kpi kpi-red"><span class="kpi-label">Removed</span><strong id="sync-removed" class="kpi-val">0</strong></div>
+        </div>
+        <div class="split-2">
+          <section class="card">
+            <div class="card-head">
+              <h2>Local Telemetry Sources</h2>
+              <span id="sync-sources-count" class="pill">0</span>
+            </div>
+            <ul id="sync-sources-list" class="activity-list"><li class="muted">No sync executed yet</li></ul>
+          </section>
+          <section class="card">
+            <div class="card-head">
+              <h2>Synced Inventory Summary</h2>
+              <span id="sync-total-pill" class="pill">0</span>
+            </div>
+            <p id="sync-status" class="muted" role="status">Ready to sync local reports and telemetry files.</p>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW: WORKSPACE (READ-ONLY FILE BROWSER) -->
+      <section id="view-workspace" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Authorized Workspace Browser</h1>
+            <p class="muted">Read-only file explorer strictly confined to the authorized working directory (symlinks &amp; token files blocked; secrets masked before display)</p>
+          </div>
+          <div class="page-actions">
+            <button id="ws-up-btn" type="button" class="btn-secondary small">Up Directory</button>
+            <button id="ws-refresh-btn" type="button" class="btn-secondary small">Refresh</button>
+          </div>
+        </div>
+        <div class="split-2 workspace-split">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Directory Contents</h2>
+                <span id="ws-cwd-label" class="muted mono">.</span>
+              </div>
+              <span id="ws-root-label" class="pill">read-only</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>NAME</th><th>TYPE</th><th>SIZE</th><th>ACTION</th></tr></thead>
+                <tbody id="ws-list-body"><tr><td colspan="4" class="empty-state muted">Loading workspace…</td></tr></tbody>
+              </table>
+            </div>
+          </section>
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>File Preview</h2>
+                <span id="ws-file-meta" class="muted mono">Select a file (64 KiB max, secret masking active)</span>
+              </div>
+              <span id="ws-masked-pill" class="pill" hidden>Masked</span>
+            </div>
+            <pre id="ws-file-content" class="code-out ws-preview">(Select a text report, config, or log file to inspect)</pre>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW: ADMINISTRATION -> NOTIFICATIONS -->
+      <section id="view-notifications" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Notifications (Webhooks)</h1>
+            <p class="muted">Configure Slack, Microsoft Teams, or generic JSON outbound webhooks (title, severity, location only — never source code; external URLs require https:// and are masked to host)</p>
+          </div>
+          <div class="page-actions">
+            <button id="wh-test-all-btn" type="button" class="btn-secondary small">Send test (all enabled)</button>
+            <button id="wh-summary-all-btn" type="button" class="small">Send summary now</button>
+          </div>
+        </div>
+        <div class="split-2">
+          <section class="card">
+            <div class="card-head"><h2>Add / Update Webhook</h2></div>
+            <form id="wh-form" class="settings-grid">
+              <input id="wh-id" type="hidden">
+              <label>Label <input id="wh-name" type="text" required placeholder="SOC Alerts Slack"></label>
+              <label>Provider
+                <select id="wh-kind">
+                  <option value="slack">Slack Incoming Webhook</option>
+                  <option value="teams">Microsoft Teams Webhook</option>
+                  <option value="generic">Generic JSON Webhook</option>
+                </select>
+              </label>
+              <label class="full-span">Webhook URL (https:// required for external hosts)
+                <input id="wh-url" type="url" placeholder="https://hooks.slack.com/services/...">
+              </label>
+              <label>Minimum Severity
+                <select id="wh-min-sev">
+                  <option value="critical">Critical</option>
+                  <option value="high" selected>High</option>
+                  <option value="medium">Medium</option>
+                  <option value="low">Low</option>
+                  <option value="info">Info</option>
+                </select>
+              </label>
+              <label class="gov-item"><input id="wh-enabled" type="checkbox" checked> <span><strong>Enabled</strong><small class="muted">Deliver alerts meeting minimum severity</small></span></label>
+              <div class="form-actions">
+                <button type="submit">Save Webhook</button>
+                <button id="wh-clear-btn" type="button" class="btn-secondary">Clear</button>
+                <span id="wh-status" class="muted" role="status"></span>
+              </div>
+            </form>
+          </section>
+          <section class="card">
+            <div class="card-head">
+              <h2>Configured Webhooks (URLs Masked)</h2>
+              <span id="wh-count-pill" class="pill">0</span>
+            </div>
+            <div id="wh-list" class="gov-list"><p class="muted">No webhooks configured yet</p></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW: ADMINISTRATION -> CHAT BOT -->
+      <section id="view-chatbot" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>Chat bot (Outbound Only)</h1>
+            <p class="muted">Send alerts to Telegram, LINE Messaging API, or Slack in strictly outbound-only mode (inbound commands are never accepted; tokens are always masked)</p>
+          </div>
+          <div class="page-actions">
+            <button id="cb-test-btn" type="button" class="btn-secondary small">Send test message</button>
+            <button id="cb-summary-btn" type="button" class="small">Send summary now</button>
+          </div>
+        </div>
+        <section class="card">
+          <form id="cb-form" class="gov-list">
+            <div class="settings-grid">
+              <label class="gov-item"><input id="cb-enabled" type="checkbox"> <span><strong>Enable outbound Chat bot alerts</strong><small class="muted">Outbound-only notifications — inbound bot polling/webhooks disabled</small></span></label>
+              <label>Minimum Severity
+                <select id="cb-min-sev">
+                  <option value="critical">Critical</option>
+                  <option value="high" selected>High</option>
+                  <option value="medium">Medium</option>
+                  <option value="low">Low</option>
+                  <option value="info">Info</option>
+                </select>
+              </label>
+            </div>
+            <div class="cards-2">
+              <div class="jail-block">
+                <div class="jail-head"><strong>Telegram Bot</strong><label><input id="cb-tg-enabled" type="checkbox"> Enabled</label></div>
+                <div class="settings-grid">
+                  <label class="full-span">Bot Token <span id="cb-tg-mask" class="muted mono">not configured</span>
+                    <input id="cb-tg-token" type="password" placeholder="Leave blank to keep existing token" autocomplete="off">
+                  </label>
+                  <label class="full-span">Chat ID <input id="cb-tg-chat" type="text" placeholder="-1001234567890" autocomplete="off"></label>
+                </div>
+              </div>
+              <div class="jail-block">
+                <div class="jail-head"><strong>LINE Messaging API</strong><label><input id="cb-line-enabled" type="checkbox"> Enabled</label></div>
+                <div class="settings-grid">
+                  <label class="full-span">Channel Access Token <span id="cb-line-mask" class="muted mono">not configured</span>
+                    <input id="cb-line-token" type="password" placeholder="Leave blank to keep existing token" autocomplete="off">
+                  </label>
+                  <label class="full-span">Target User / Group ID <input id="cb-line-target" type="text" placeholder="U123456..." autocomplete="off"></label>
+                </div>
+              </div>
+            </div>
+            <div class="jail-block">
+              <div class="jail-head"><strong>Slack Incoming Webhook (Chat bot mirror)</strong><label><input id="cb-slack-enabled" type="checkbox"> Enabled</label></div>
+              <label>Webhook URL <span id="cb-slack-mask" class="muted mono">not configured</span>
+                <input id="cb-slack-url" type="url" placeholder="https://hooks.slack.com/services/... (leave blank to keep)" autocomplete="off">
+              </label>
+            </div>
+            <div class="form-actions">
+              <button type="submit">Save Chat bot Settings</button>
+              <span id="cb-status" class="muted" role="status"></span>
+            </div>
+          </form>
+        </section>
+      </section>
+
+      <!-- VIEW: ADMINISTRATION -> LOGS -->
+      <section id="view-logs" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>System Logs</h1>
+            <p class="muted">Read-only in-memory ring buffer covering scans, API state changes, approvals, tools/MCP calls, notifications, and errors (secrets redacted)</p>
+          </div>
+          <div class="page-actions">
+            <button id="logs-refresh-btn" type="button" class="btn-secondary small">Refresh Logs</button>
+          </div>
+        </div>
+        <section class="card">
+          <div class="card-head">
+            <div class="logs-filters">
+              <select id="logs-level-filter" aria-label="Filter log level">
+                <option value="all">All Levels</option>
+                <option value="error">Error</option>
+                <option value="warn">Warn</option>
+                <option value="info">Info</option>
+              </select>
+              <select id="logs-cat-filter" aria-label="Filter log category">
+                <option value="all">All Categories</option>
+                <option value="scan">Scan / Guard</option>
+                <option value="api">API</option>
+                <option value="approval">Approval</option>
+                <option value="tool">Tool / MCP</option>
+                <option value="notify">Notify / Chatbot</option>
+                <option value="settings">Settings</option>
+                <option value="system">System</option>
+              </select>
+              <input id="logs-search" type="search" placeholder="Filter log messages…">
+            </div>
+            <span id="logs-meta-pill" class="pill">0 / 500</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>SEQ</th><th>TIMESTAMP</th><th>LEVEL</th><th>CATEGORY</th><th>MESSAGE</th></tr></thead>
+              <tbody id="logs-body"><tr><td colspan="5" class="empty-state muted">No log entries recorded</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW: ADMINISTRATION -> SYSTEM SETTINGS -->
+      <section id="view-settings" class="view" hidden>
+        <div class="page-head">
+          <div>
+            <h1>System Settings</h1>
+            <p class="muted">Non-privilege-expanding console defaults (cannot add targets or modify startup log/web-root scope)</p>
+          </div>
+        </div>
+        <div class="split-2">
+          <section class="card">
+            <div class="card-head"><h2>Console &amp; Runtime Preferences</h2></div>
+            <form id="sys-settings-form" class="settings-grid">
+              <label>Default Check Mode
+                <select id="sys-check-mode">
+                  <option value="standard">Standard thresholds</option>
+                  <option value="strict_ai">Strict AI thresholds</option>
+                </select>
+              </label>
+              <label>Log Retention Limit (ring buffer entries, 100–2000)
+                <input id="sys-log-limit" type="number" min="100" max="2000" value="500">
+              </label>
+              <label>Overview Cache TTL (seconds, 2–300)
+                <input id="sys-ttl" type="number" min="2" max="300" value="5">
+              </label>
+              <label>Console Language
+                <select id="sys-lang">
+                  <option value="en">English</option>
+                  <option value="th">ไทย (Thai)</option>
+                </select>
+              </label>
+              <label>Theme
+                <select id="sys-theme">
+                  <option value="light">Clean Light SaaS</option>
+                  <option value="slate">Slate Contrast</option>
+                </select>
+              </label>
+              <label class="gov-item full-span"><input id="sys-online" type="checkbox"> <span><strong>Allow online threat/LLM lookups</strong><small class="muted">When unchecked, external HTTP lookups for enrichment remain disabled</small></span></label>
+              <label class="gov-item full-span"><input id="sys-ext-tools" type="checkbox"> <span><strong>Allow external tools / MCP helpers</strong><small class="muted">Enable registered local tools and MCP checks within agent guardrails</small></span></label>
+              <div class="form-actions">
+                <button type="submit">Save System Settings</button>
+                <span id="sys-settings-status" class="muted" role="status"></span>
+              </div>
+            </form>
+          </section>
+          <section class="card">
+            <div class="card-head">
+              <h2>Startup Authorized Scope (Read-Only)</h2>
+              <span class="pill">Locked at startup</span>
+            </div>
+            <p class="muted mb-gap">These paths and targets are locked from CLI/redguard.toml at startup and cannot be expanded from the web console:</p>
+            <dl id="sys-scope-summary" class="sys-dl"></dl>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- APEX-style Command Search Dialog (⌘J / /) -->
+<div id="cmd-dialog" class="cmd-backdrop" role="dialog" aria-modal="true" aria-label="Command Search" hidden>
+  <div class="cmd-panel">
+    <div class="cmd-input-row">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="global-search" type="search" placeholder="Search pages, IPs, attacks, or type an autonomous prompt…" autocomplete="off">
+      <kbd>ESC</kbd>
+    </div>
+    <div id="cmd-results" class="cmd-list" role="listbox"></div>
+  </div>
+</div>
 </body>
 </html>

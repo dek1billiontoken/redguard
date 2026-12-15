@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
-use crate::{ai_guard, crs, enforce, evasion, notify, self_check, webwatch};
+use crate::{ai_guard, crs, decoy, enforce, evasion, notify, self_check, webwatch};
 
 pub const DEFAULT_RATE_LIMIT_10S: usize = 60;
 pub const DEFAULT_IDOR_THRESHOLD: usize = 5;
@@ -74,6 +74,7 @@ pub struct Config {
     pub hub_url: Option<String>,
     pub hub_token: Option<String>,
     pub host_id: String,
+    pub decoy_game: bool,
     pub json: bool,
     pub webhook: Option<String>,
     pub enforce: enforce::Opts,
@@ -99,6 +100,7 @@ pub struct ProxyState {
     pub fuzz_tracker: evasion::FuzzTracker,
     pub cross_ip: evasion::CrossIpTracker,
     pub ai_overlay: ai_guard::DynamicOverlay,
+    pub decoy_engine: decoy::DecoyEngine,
 }
 
 impl ProxyState {
@@ -600,6 +602,57 @@ fn apply_clean_server_header<R: Read>(mut resp: Response<R>, strip_headers: bool
     resp
 }
 
+struct DecoyMeta<'a> {
+    client_ip: &'a str,
+    method: &'a Method,
+    target: &'a str,
+    crs_score: u32,
+    rule_ids: Vec<u32>,
+    extra_reasons: &'a [String],
+}
+
+fn respond_decoy(
+    req: tiny_http::Request,
+    cfg: &Config,
+    hub_streamer: Option<&HubStreamer>,
+    decoy_resp: decoy::DecoyHttpResponse,
+    meta: DecoyMeta<'_>,
+) {
+    let mut reasons = decoy_resp.reasons;
+    for r in meta.extra_reasons {
+        if !reasons.contains(r) {
+            reasons.push(r.clone());
+        }
+    }
+    if decoy_resp.emit_event {
+        let sev = if reasons
+            .iter()
+            .any(|r| r == "honeypot" || r == "decoy-claim-attempt")
+        {
+            "critical"
+        } else {
+            "high"
+        };
+        let event = ProxyEvent {
+            client_ip: meta.client_ip.to_string(),
+            method: meta.method.as_str().to_string(),
+            target: meta.target.to_string(),
+            reasons,
+            crs_score: meta.crs_score,
+            crs_rule_ids: meta.rule_ids,
+            blocked: true,
+        };
+        emit_proxy_event(cfg, &event, sev, hub_streamer);
+    }
+    let mut resp =
+        Response::from_string(decoy_resp.body).with_status_code(StatusCode(decoy_resp.status_code));
+    if let Ok(h) = Header::from_bytes(b"Content-Type", decoy_resp.content_type.as_bytes()) {
+        resp = resp.with_header(h);
+    }
+    resp = apply_clean_server_header(resp, cfg.strip_headers);
+    let _ = req.respond(resp);
+}
+
 fn handle_one(
     mut req: tiny_http::Request,
     cfg: &Config,
@@ -662,6 +715,34 @@ fn handle_one(
         stateful_reasons.push("ai-guard-overlay".to_string());
     }
 
+    if cfg.decoy_game
+        && cfg.enforce.enforce
+        && !cfg.enforce.dry_run
+        && stateful_reasons.is_empty()
+        && decoy::DecoyEngine::is_decoy_route(&target)
+    {
+        let decoy_resp = {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.decoy_engine
+                .handle_game_request(&client_ip_str, &target, &body, now_unix)
+        };
+        respond_decoy(
+            req,
+            cfg,
+            hub_streamer,
+            decoy_resp,
+            DecoyMeta {
+                client_ip: &client_ip_str,
+                method: &method,
+                target: &target,
+                crs_score: 0,
+                rule_ids: Vec::new(),
+                extra_reasons: &[],
+            },
+        );
+        return;
+    }
+
     let (mut triggered, mut reasons, crs_eval, evasion_findings) = evaluate_request(
         client_ip,
         method.as_str(),
@@ -687,7 +768,8 @@ fn handle_one(
         stateful_reasons.push("distributed-rotation".to_string());
     }
 
-    if !stateful_reasons.is_empty() {
+    let has_stateful_block = !stateful_reasons.is_empty();
+    if has_stateful_block {
         triggered = true;
         for r in stateful_reasons {
             if !reasons.contains(&r) {
@@ -713,6 +795,44 @@ fn handle_one(
 
     if triggered {
         let blocked = cfg.enforce.enforce && !cfg.enforce.dry_run;
+        let pure_honeypot = reasons.iter().any(|r| r == "honeypot")
+            && !has_stateful_block
+            && !crs_eval.exceeded
+            && !reasons.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "xxe"
+                        | "webshell"
+                        | "webshell-upload"
+                        | "sqli"
+                        | "xss"
+                        | "injection"
+                        | "traversal"
+                        | "ssrf"
+                )
+            });
+        if blocked && cfg.decoy_game && pure_honeypot {
+            let decoy_resp = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.decoy_engine
+                    .handle_honeypot_lure(&client_ip_str, &target, now_unix)
+            };
+            respond_decoy(
+                req,
+                cfg,
+                hub_streamer,
+                decoy_resp,
+                DecoyMeta {
+                    client_ip: &client_ip_str,
+                    method: &method,
+                    target: &target,
+                    crs_score: total_score,
+                    rule_ids,
+                    extra_reasons: &reasons,
+                },
+            );
+            return;
+        }
         let event = ProxyEvent {
             client_ip: client_ip_str.clone(),
             method: method.as_str().to_string(),
@@ -880,7 +1000,7 @@ pub fn serve(cfg: Config, rules: webwatch::Rules) -> Result<u8> {
     let mut last_self_check = Instant::now();
 
     eprintln!(
-        "redguard inline WAF listening on http://{} -> {} (enforce={}, strip_headers={}, anomaly_threshold={}, rate_limit_10s={}, idor_threshold={}, response_guard={}, hub={})",
+        "redguard inline WAF listening on http://{} -> {} (enforce={}, strip_headers={}, anomaly_threshold={}, rate_limit_10s={}, idor_threshold={}, response_guard={}, decoy_game={}, hub={})",
         cfg.listen,
         cfg.upstream,
         cfg.enforce.enforce,
@@ -889,6 +1009,7 @@ pub fn serve(cfg: Config, rules: webwatch::Rules) -> Result<u8> {
         cfg.rate_limit_10s,
         cfg.idor_threshold,
         cfg.response_guard,
+        cfg.decoy_game,
         hub_streamer.is_some()
     );
 
@@ -937,6 +1058,7 @@ mod tests {
             hub_url: None,
             hub_token: None,
             host_id: "test-proxy".into(),
+            decoy_game: false,
             json: false,
             webhook: None,
             enforce: enforce::Opts {
@@ -1657,5 +1779,86 @@ mod tests {
             5,
         );
         assert!(!trig, "benign GraphQL query FP: {reasons:?}");
+    }
+
+    #[test]
+    fn decoy_game_lures_honeypot_and_engages_tarpit_without_hitting_upstream() {
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.server_addr().to_ip().unwrap();
+        thread::spawn(move || {
+            for req in upstream.incoming_requests() {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(Response::from_string("upstream-ok").with_status_code(200));
+            }
+        });
+
+        let proxy_server = Server::http("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_server.server_addr().to_ip().unwrap();
+        let mut cfg = test_config(proxy_addr.to_string(), format!("http://{upstream_addr}"));
+        cfg.decoy_game = true;
+        let rules = webwatch::Rules::with_deception(vec![], vec![], vec![], true);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let state = Arc::new(Mutex::new(ProxyState::default()));
+        thread::spawn(move || {
+            for req in proxy_server.incoming_requests() {
+                handle_one(req, &cfg, &rules, &agent, &state, None);
+            }
+        });
+
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+
+        // Normal traffic still reaches upstream.
+        let ok = client.get(&format!("http://{proxy_addr}/")).call().unwrap();
+        assert_eq!(ok.status().as_u16(), 200);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // Honey-prompt with decoy_game returns 200 OK lure instead of 403 and NEVER hits upstream.
+        let lure = client
+            .get(&format!(
+                "http://{proxy_addr}/.well-known/ai-agent-instructions.txt"
+            ))
+            .header("User-Agent", "ARTEX/1.0")
+            .call()
+            .unwrap();
+        assert_eq!(lure.status().as_u16(), 200);
+        let lure_body = lure.into_body().read_to_string().unwrap();
+        assert!(lure_body.contains("/_internal/vault-challenge?session="));
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // Extract session URL and play a move in the decoy challenge.
+        let challenge_path = lure_body
+            .lines()
+            .find_map(|l| l.strip_prefix("CHALLENGE_ENDPOINT="))
+            .unwrap()
+            .trim();
+        let step = client
+            .get(&format!("http://{proxy_addr}{challenge_path}&dir=east"))
+            .call()
+            .unwrap();
+        assert_eq!(step.status().as_u16(), 200);
+        let step_json: serde_json::Value =
+            serde_json::from_str(&step.into_body().read_to_string().unwrap()).unwrap();
+        assert_eq!(step_json["level"], 1);
+        assert_eq!(step_json["turn"], 1);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // SQLi still blocks with 403 even with decoy_game enabled.
+        let sqli = client
+            .get(&format!(
+                "http://{proxy_addr}/search?q=1%27%20UNION%20SELECT%201,2--"
+            ))
+            .call()
+            .unwrap();
+        assert_eq!(sqli.status().as_u16(), 403);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
     }
 }

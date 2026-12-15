@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/redguard.jpg" alt="redguard logo: a crimson watchdog emblem inside a dark obsidian shield" width="200">
+  <img src="./assets/redguard.png" alt="redguard logo: a vintage cartoon guard turtle mascot with a crimson shell and red bandana" width="200">
 </p>
 
 <h1 align="center">redguard</h1>

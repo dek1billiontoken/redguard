@@ -382,7 +382,7 @@ fn is_hidden_unicode_char(ch: char) -> bool {
     )
 }
 
-fn mask_secrets(s: &str) -> String {
+pub(crate) fn mask_secrets(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
